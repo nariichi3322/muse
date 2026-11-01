@@ -881,7 +881,8 @@ export default class {
         return;
       }
 
-      this.startTrackingPosition(positionSeconds);
+      // Extraction can reveal a live broadcast after the seek was requested; it starts at the live edge.
+      this.startTrackingPosition(currentSong.isLive ? 0 : positionSeconds);
       this.status = STATUS.PLAYING;
       this.nowPlaying = currentSong;
       this.nowPlayingQueueEntryVersion = currentQueueEntryVersion;
@@ -1435,7 +1436,8 @@ export default class {
   private prefetchNextSongIfDue(): void {
     const current = this.getCurrent();
     const next = this.queue[this.queuePosition + 1];
-    if (!current || !next || this.loopCurrentSong || this.prefetchedMedia?.song === next) {
+    // Song loop never repeats a live entry, so the next song still follows it.
+    if (!current || !next || (this.loopCurrentSong && !current.isLive) || this.prefetchedMedia?.song === next) {
       return;
     }
 
@@ -1625,7 +1627,6 @@ export default class {
       return 'continue';
     }
 
-    this.lastLiveStallRecovery = {queueEntryId, at: Date.now()};
     const attempt = this.playbackAttempts.latest();
     const live = await this.isStillLive(current).catch(() => false);
     // Pause, resume, skip, or stop during the check owns the player now, whatever the result.
@@ -1634,7 +1635,13 @@ export default class {
       return 'stale';
     }
 
-    return live ? 'replay' : 'continue';
+    if (!live) {
+      return 'continue';
+    }
+
+    // The cooldown counts only replays that actually happen.
+    this.lastLiveStallRecovery = {queueEntryId, at: Date.now()};
+    return 'replay';
   }
 
   private async isStillLive(song: QueuedSong): Promise<boolean> {

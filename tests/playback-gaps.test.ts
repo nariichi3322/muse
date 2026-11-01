@@ -1157,6 +1157,24 @@ describe('live stall recovery', () => {
     expect(getStream).toHaveBeenCalledOnce();
   });
 
+  it('does not spend the recovery cooldown on a live check that a newer action discarded', async () => {
+    const check = deferredLive();
+    const {getStream, isStillLive, live, player} = setup(check.check);
+    await player.play();
+    const pending = idle(player);
+    player.pause();
+    await player.play();
+    check.resolve(true);
+    await pending;
+    isStillLive.mockImplementation(async () => true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const startsBeforeStall = getStream.mock.calls.length;
+    await idle(player);
+    expect(isStillLive).toHaveBeenCalledTimes(2);
+    expect(player.getCurrent()).toBe(live);
+    expect(getStream).toHaveBeenCalledTimes(startsBeforeStall + 1);
+  });
+
   it('never checks a non-live song', async () => {
     const {player} = makeReadyPlayer();
     const isStillLive = vi.fn(async () => true);

@@ -2548,3 +2548,36 @@ describe('live HLS start index', () => {
     player.disconnect();
   });
 });
+
+describe('live detected after queueing', () => {
+  const song = (overrides: Partial<QueuedSong> = {}): QueuedSong => ({title: 'Media', artist: 'Artist', url: 'abcdefghijk', length: 1200, offset: 0, playlist: null, isLive: false, thumbnailUrl: null, source: MediaSource.Youtube, addedInChannelId: 'text', requestedBy: 'user', ...overrides});
+  const media = (isLive: boolean) => ({stdout: JSON.stringify({url: 'https://media.example/stream', is_live: isLive})});
+
+  it('reports position zero when extraction for a seek reveals a live broadcast', async () => {
+    dependencyMocks.createAudioPlayer.mockImplementation(() => ({
+      state: {status: 'playing'}, listeners: vi.fn(() => []), on: vi.fn(), play: vi.fn(), pause: vi.fn(), stop: vi.fn(),
+    }));
+    dependencyMocks.createAudioResource.mockImplementation((sourceStream: Readable) => ({sourceStream, volume: {setVolume: vi.fn()}}));
+    dependencyMocks.execa.mockResolvedValueOnce(media(false)).mockResolvedValueOnce(media(true));
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection().connection as never;
+    Object.assign(player, {createReadStream: vi.fn(async () => new PassThrough())});
+    const current = song();
+    player.add(current);
+    await player.play();
+    await player.seek(30);
+    expect(current.isLive).toBe(true);
+    expect(player.getPosition()).toBe(0);
+    player.disconnect();
+  });
+
+  it('prefetches after a live entry even when song loop is on, because loop skips live entries', () => {
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    player.add(song({isLive: true, length: 0}));
+    player.add(song({url: 'nextvideo01'}));
+    player.loopCurrentSong = true;
+    (player as unknown as {prefetchNextSongIfDue(): void}).prefetchNextSongIfDue();
+    expect(dependencyMocks.execa).toHaveBeenCalledOnce();
+    expect(dependencyMocks.execa.mock.calls[0][1].at(-1)).toBe('https://www.youtube.com/watch?v=nextvideo01');
+  });
+});
