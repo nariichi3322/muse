@@ -248,6 +248,11 @@ export default class {
   }
 
   disconnect(reason: PlaybackStopReason = 'manual-disconnect'): void {
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+
     if (this.voiceConnection) {
       logPlaybackDiagnostic('disconnect', {...this.getPlaybackDiagnostics(), reason});
     }
@@ -914,7 +919,7 @@ export default class {
 
     // Cancel any pending idle disconnection
     if (this.disconnectTimer) {
-      clearInterval(this.disconnectTimer);
+      clearTimeout(this.disconnectTimer);
       this.disconnectTimer = null;
     }
 
@@ -1648,6 +1653,16 @@ export default class {
 
   private async finishQueue(): Promise<void> {
     this.invalidatePlaybackAttempts();
+    // A play or disconnect during the settings lookup owns the player afterwards.
+    const attempt = this.playbackAttempts.latest();
+    const {voiceConnection} = this;
+    const ownsIdle = () => this.playbackAttempts.isLatest(attempt)
+      && this.voiceConnection === voiceConnection && this.status === STATUS.IDLE;
+    if (this.disconnectTimer) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
+    }
+
     this.stopTrackingPosition();
     this.status = STATUS.IDLE;
     this.stopAudioPlayer(true);
@@ -1659,16 +1674,23 @@ export default class {
     this.requestPlayingMessageUpdate();
 
     const settings = await getGuildSettings(this.guildId);
+    if (!ownsIdle()) {
+      return;
+    }
 
     const {secondsToWaitAfterQueueEmpties} = settings;
     if (secondsToWaitAfterQueueEmpties !== 0) {
-      this.disconnectTimer = setTimeout(() => {
-        // Make sure we are not accidentally playing
-        // when disconnecting
-        if (this.status === STATUS.IDLE) {
+      const timer = setTimeout(() => {
+        if (this.disconnectTimer !== timer) {
+          return;
+        }
+
+        this.disconnectTimer = null;
+        if (ownsIdle()) {
           this.disconnect('queue-empty-timeout');
         }
       }, secondsToWaitAfterQueueEmpties * 1000);
+      this.disconnectTimer = timer;
     }
   }
 

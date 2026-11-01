@@ -372,3 +372,50 @@ describe('disconnect reason diagnostics', () => {
     expect(player.disconnect).toHaveBeenCalledWith(missing ? 'channel-unavailable' : 'no-listeners');
   });
 });
+
+describe('empty-queue timer ownership', () => {
+  it('does not schedule an old settings result after newer playback starts', async () => {
+    const player = new Player({} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection() as never;
+    let resolve!: (settings: object) => void;
+    mocks.getGuildSettings.mockReturnValueOnce(new Promise(done => {
+      resolve = done;
+    }));
+    const old = getPrivateState(player).finishQueue();
+    player.add(makeSong());
+    Object.assign(player, {getStream: vi.fn().mockResolvedValue(Readable.from([]))});
+    await player.play();
+    resolve({secondsToWaitAfterQueueEmpties: 30});
+    await old;
+    expect(getPrivateState(player).disconnectTimer).toBeNull();
+    expect(player.status).toBe(STATUS.PLAYING);
+  });
+
+  it('does not disconnect a replacement connection after an old settings lookup', async () => {
+    const player = new Player({} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection() as never;
+    let resolve!: (settings: object) => void;
+    mocks.getGuildSettings.mockReturnValueOnce(new Promise(done => {
+      resolve = done;
+    }));
+    const old = getPrivateState(player).finishQueue();
+    player.disconnect();
+    const replacement = makeVoiceConnection();
+    player.voiceConnection = replacement as never;
+    resolve({secondsToWaitAfterQueueEmpties: 30});
+    await old;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(replacement.destroy).not.toHaveBeenCalled();
+    expect(player.voiceConnection).toBe(replacement);
+  });
+
+  it('clears a scheduled queue timeout on explicit disconnect', async () => {
+    const player = new Player({} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection() as never;
+    mocks.getGuildSettings.mockResolvedValue({secondsToWaitAfterQueueEmpties: 30});
+    await getPrivateState(player).finishQueue();
+    player.disconnect();
+    expect(getPrivateState(player).disconnectTimer).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
