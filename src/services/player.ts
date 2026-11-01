@@ -286,6 +286,10 @@ export default class {
   }
 
   async seek(positionSeconds: number, {preservePausedState = false} = {}): Promise<void> {
+    if (this.getCurrent()?.isLive) {
+      throw new Error('Seeking is not supported for livestreams.');
+    }
+
     // Playback that is still starting is reported as paused, but the user expects it to keep playing.
     const stayPaused = preservePausedState && this.status === STATUS.PAUSED && !this.isPlaybackStarting();
     const attempt = this.beginPlaybackAttempt();
@@ -859,12 +863,7 @@ export default class {
         return;
       }
 
-      audioPlayer = createAudioPlayer({
-        behaviors: {
-          // Needs to be somewhat high for livestreams
-          maxMissedFrames: 50,
-        },
-      });
+      audioPlayer = this.createPlaybackAudioPlayer(currentSong);
       this.audioPlayer = audioPlayer;
       voiceConnection.subscribe(audioPlayer);
       this.attachListeners();
@@ -963,12 +962,7 @@ export default class {
         return;
       }
 
-      audioPlayer = createAudioPlayer({
-        behaviors: {
-          // Needs to be somewhat high for livestreams
-          maxMissedFrames: 50,
-        },
-      });
+      audioPlayer = this.createPlaybackAudioPlayer(currentSong);
       this.audioPlayer = audioPlayer;
       voiceConnection.subscribe(audioPlayer);
       this.attachListeners();
@@ -1159,6 +1153,20 @@ export default class {
     return hasha(url);
   }
 
+  private getRangeInputOptions(song: QueuedSong, {seek, to}: {seek?: number; to?: number}): string[] {
+    // Live media has no fixed timeline to seek within or end at.
+    if (song.isLive) {
+      return [];
+    }
+
+    return [...(seek ? ['-ss', seek.toString()] : []), ...(to ? ['-to', to.toString()] : [])];
+  }
+
+  private createPlaybackAudioPlayer(song: QueuedSong): AudioPlayer {
+    // Each missed frame is 20 ms: live streams ride out 10-second segment gaps, VOD ends after 1 second.
+    return createAudioPlayer({behaviors: {maxMissedFrames: song.isLive ? 500 : 50}});
+  }
+
   private getAudioCacheKey(song: QueuedSong, to?: number): string {
     // Cached audio starts at zero but may end at a chapter or SponsorBlock boundary.
     // Version the key to avoid reusing legacy URL-only entries with unknown bounds.
@@ -1199,7 +1207,8 @@ export default class {
 
     const cacheKey = this.getAudioCacheKey(song, options.to);
     const cacheHash = this.getHashForCache(cacheKey);
-    const cachedEntry = await this.fileCache.getEntryFor(cacheHash);
+    // Live media is never cached, so an old entry for the same URL must not be replayed.
+    const cachedEntry = song.isLive ? undefined : await this.fileCache.getEntryFor(cacheHash);
     if (!isCurrent()) {
       return null;
     }
@@ -1218,10 +1227,14 @@ export default class {
       }
 
       ffmpegInput = mediaSource.url;
+      if (mediaSource.isLive) {
+        // Search and playlist metadata can miss a live broadcast; later checks rely on this.
+        song.isLive = true;
+      }
 
       // Don't cache livestreams or long videos
       const MAX_CACHE_LENGTH_SECONDS = 30 * 60; // 30 minutes
-      shouldCacheVideo = !mediaSource.isLive && song.length < MAX_CACHE_LENGTH_SECONDS && !options.seek;
+      shouldCacheVideo = !song.isLive && song.length < MAX_CACHE_LENGTH_SECONDS && !options.seek;
 
       debug(shouldCacheVideo ? 'Caching video' : 'Not caching video');
 
@@ -1244,13 +1257,7 @@ export default class {
       return null;
     }
 
-    if (options.seek) {
-      ffmpegInputOptions.push('-ss', options.seek.toString());
-    }
-
-    if (options.to) {
-      ffmpegInputOptions.push('-to', options.to.toString());
-    }
+    ffmpegInputOptions.push(...this.getRangeInputOptions(song, options));
 
     const readStreamOptions = {
       url: ffmpegInput,
@@ -1572,13 +1579,15 @@ export default class {
     }
 
     // Automatically advance queued song at end
-    if (this.loopCurrentSong && newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
+    if (this.loopCurrentSong && !this.getCurrent()?.isLive
+      && newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
       await this.seek(0);
       return;
     }
 
     // Automatically re-add current song to queue
-    if (this.loopCurrentQueue && newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
+    if (this.loopCurrentQueue && !this.getCurrent()?.isLive
+      && newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
       const currentSong = this.getCurrent();
 
       if (currentSong) {

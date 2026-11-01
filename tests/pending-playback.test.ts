@@ -53,6 +53,23 @@ beforeEach(() => {
 afterEach(() => {for (const close of cleanup.splice(0)) close(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks();});
 
 describe('real pending playback cancellation', () => {
+  it.each(['song', 'queue', 'both'])('settles a terminated live source with %s loop selected', async loop => {
+    const {player, input, state} = makePlayer({live: true});
+    await player.play();
+    player.loopCurrentSong = loop !== 'queue';
+    player.loopCurrentQueue = loop !== 'song';
+    state.audioPlayer._stepPrepare();
+    input.push(null);
+    input.read(0);
+    await new Promise<void>(resolve => {
+      process.nextTick(resolve);
+    });
+    state.audioPlayer.checkPlayable();
+    await flush();
+    expect(state.audioPlayer.state.status).toBe(AudioPlayerStatus.Idle);
+    expect(player.status).toBe(STATUS.IDLE);
+  });
+
   it('the actual pause command can cancel a pending Playing confirmation', async () => {
     const {player, input, state} = makePlayer({buffered: false});
     const pending = player.play();

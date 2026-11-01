@@ -1028,6 +1028,8 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
 
   describe('delayed media startup cancellation', () => {
     const makeStartupPlayer = () => {
+      // These cases seek VOD; the shared fixture response reports a live broadcast.
+      dependencyMocks.execa.mockResolvedValue({stdout: JSON.stringify({...JSON.parse(VALID_MEDIA_RESPONSE), is_live: false})});
       vi.useFakeTimers({toFake: ['Date', 'setInterval', 'clearInterval']});
       vi.setSystemTime(new Date('2026-10-24T00:00:00Z'));
       vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -2260,5 +2262,98 @@ describe('bounded YouTube extraction fallbacks', () => {
 
     await expect(getYouTubeMediaSource('abcdefghijk')).rejects.toThrow('The page needs to be reloaded');
     expect(dependencyMocks.execa).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('live ranges, cache isolation and extraction ownership', () => {
+  const makeSong = (isLive = false, length = 1200): QueuedSong => ({title: 'Media', artist: 'Artist', url: 'abcdefghijk', length, offset: 0, playlist: null, isLive, thumbnailUrl: null, source: MediaSource.Youtube, addedInChannelId: 'text', requestedBy: 'user'});
+  const getStream = async (player: Player, song: QueuedSong, options: {seek?: number; to?: number} = {}) => (player as unknown as {
+    getStream(input: QueuedSong, options: {seek?: number; to?: number}): Promise<Readable>;
+  }).getStream(song, options);
+  const makePlayingPlayer = (cache: object = {getEntryFor: vi.fn().mockResolvedValue(null)}) => {
+    dependencyMocks.createAudioPlayer.mockImplementation(() => ({
+      state: {status: 'playing'}, listeners: vi.fn(() => []), on: vi.fn(), play: vi.fn(), pause: vi.fn(), stop: vi.fn(),
+    }));
+    dependencyMocks.createAudioResource.mockImplementation((sourceStream: Readable) => ({sourceStream, volume: {setVolume: vi.fn()}}));
+    const player = new Player(cache as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection().connection as never;
+    return player;
+  };
+
+  it.each([true, false])('never applies finite ranges or writes cache when live is known=%s', async knownLive => {
+    const cache = {getEntryFor: vi.fn().mockResolvedValue(null), createWriteStream: vi.fn()};
+    const player = new Player(cache as never, GUILD_ID);
+    const createReadStream = vi.fn().mockResolvedValue(new PassThrough());
+    Object.assign(player, {createReadStream});
+    const song = makeSong(knownLive);
+    (await getStream(player, song, {seek: 20, to: 1200})).destroy();
+    const options = createReadStream.mock.calls[0][0] as {ffmpegInputOptions: string[]; cache: boolean; diagnostics: {isLive: boolean}};
+    expect(options.ffmpegInputOptions).not.toContain('-ss');
+    expect(options.ffmpegInputOptions).not.toContain('-to');
+    expect(options.cache).toBe(false);
+    expect(options.diagnostics.isLive).toBe(true);
+    expect(song.isLive).toBe(true);
+    if (knownLive) {
+      expect(cache.getEntryFor).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not reuse a legacy cache entry for known live media', async () => {
+    const cache = {getEntryFor: vi.fn().mockResolvedValue({path: '/cache/old.webm', generation: 'old'})};
+    const player = new Player(cache as never, GUILD_ID);
+    const createReadStream = vi.fn().mockResolvedValue(new PassThrough());
+    Object.assign(player, {createReadStream});
+    (await getStream(player, makeSong(true))).destroy();
+    expect(cache.getEntryFor).not.toHaveBeenCalled();
+    expect(createReadStream).toHaveBeenCalledWith(expect.objectContaining({url: 'https://media.example/requested.webm', cache: false}));
+  });
+
+  it.each(['disconnect', 'next-entry'])('drops a stale extraction without FFmpeg or metadata updates after %s', async action => {
+    const extraction = makeDeferred<{stdout: string}>();
+    dependencyMocks.execa.mockImplementationOnce(async () => extraction.promise);
+    const player = makePlayingPlayer();
+    const song = makeSong();
+    player.add(song);
+    const pending = player.play();
+    await flushAsyncWork();
+    if (action === 'disconnect') {
+      player.disconnect();
+    } else {
+      player.add({...makeSong(), url: 'lmnopqrstuv'});
+      player.manualForward(1);
+    }
+
+    extraction.resolve({stdout: VALID_MEDIA_RESPONSE});
+    await expect(pending).resolves.toBeUndefined();
+    expect(dependencyMocks.ffmpeg).not.toHaveBeenCalled();
+    expect(song.isLive).toBe(false);
+  });
+
+  it('destroys the just-created stream if ownership expires during FFmpeg startup', async () => {
+    const startup = makeDeferred<Readable>();
+    const player = makePlayingPlayer();
+    Object.assign(player, {createReadStream: vi.fn(async () => startup.promise)});
+    player.add(makeSong());
+    const pending = player.play();
+    await flushAsyncWork();
+    player.disconnect();
+    const stream = new PassThrough();
+    startup.resolve(stream);
+    await expect(pending).resolves.toBeUndefined();
+    expect(stream.destroyed).toBe(true);
+  });
+
+  it('does not prefetch a queued entry once extraction reports it is live', async () => {
+    vi.useFakeTimers({toFake: ['setInterval', 'clearInterval']});
+    const player = makePlayingPlayer();
+    Object.assign(player, {createReadStream: vi.fn(async () => new PassThrough())});
+    const live = makeSong(false, 0);
+    player.add(live);
+    player.add(live);
+    await player.play();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(live.isLive).toBe(true);
+    expect(dependencyMocks.execa).toHaveBeenCalledOnce();
+    player.disconnect();
   });
 });

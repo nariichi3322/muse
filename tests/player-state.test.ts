@@ -1472,3 +1472,35 @@ describe('pause and voice readiness during startup', () => {
     await rejection;
   });
 });
+
+describe('live playback protection', () => {
+  it('rejects a known live seek without pausing the current playback', async () => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('Live', {isLive: true, length: 1200}));
+    await player.play();
+    await expect(player.seek(20)).rejects.toThrow('Seeking is not supported for livestreams.');
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(getStream).toHaveBeenCalledOnce();
+    expect(dependencyMocks.createAudioPlayer).toHaveBeenCalledWith({behaviors: {maxMissedFrames: 500}});
+  });
+
+  it('keeps the short missed-frame limit for VOD', async () => {
+    const {player} = makeReadyPlayer();
+    player.add(makeSong('VOD'));
+    await player.play();
+    expect(dependencyMocks.createAudioPlayer).toHaveBeenCalledWith({behaviors: {maxMissedFrames: 50}});
+  });
+
+  it.each(['song', 'queue'])('does not %s-loop a live entry when it goes Idle', async loop => {
+    const {player, getStream} = makeReadyPlayer();
+    const live = makeSong('Live', {isLive: true});
+    player.add(live);
+    await player.play();
+    player.loopCurrentSong = loop === 'song';
+    player.loopCurrentQueue = loop === 'queue';
+    await getPrivateState(player).onAudioPlayerIdle({status: 'playing'}, {status: 'idle'});
+    expect(getStream).toHaveBeenCalledOnce();
+    expect(player.getQueue()).toEqual([]);
+    expect(player.status).toBe(STATUS.IDLE);
+  });
+});
