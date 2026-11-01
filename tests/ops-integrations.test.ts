@@ -2124,3 +2124,141 @@ describe('FFmpeg termination diagnostics', () => {
     expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'disconnect', reason: 'voice-recovery-exhausted'}));
   });
 });
+
+describe('bounded YouTube extraction fallbacks', () => {
+  it('uses the Android client without the Node-runtime option for an older yt-dlp', async () => {
+    process.env.YT_DLP_PATH = '/fake/yt-dlp';
+    dependencyMocks.execa
+      .mockRejectedValueOnce({stderr: 'yt-dlp: error: no such option: --js-runtimes'})
+      .mockResolvedValueOnce({stdout: VALID_MEDIA_RESPONSE});
+
+    await expect(getYouTubeMediaSource('abcdefghijk')).resolves.toMatchObject({
+      url: 'https://media.example/requested.webm',
+      isLive: true,
+    });
+
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
+    const firstArgs = dependencyMocks.execa.mock.calls[0][1] as string[];
+    const fallbackArgs = dependencyMocks.execa.mock.calls[1][1] as string[];
+    expect(firstArgs).toContain('--js-runtimes');
+    expect(fallbackArgs).not.toContain('--js-runtimes');
+    expect(fallbackArgs).toContain('--extractor-args');
+    expect(fallbackArgs).toContain('youtube:player_client=android');
+    expect(fallbackArgs.at(-1)).toBe('https://www.youtube.com/watch?v=abcdefghijk');
+  });
+
+  it('does not retry unrelated yt-dlp extraction failures', async () => {
+    dependencyMocks.execa.mockRejectedValue({stderr: 'ERROR: upstream TLS handshake failed'});
+
+    await expect(getYouTubeMediaSource('abcdefghijk'))
+      .rejects.toThrow('yt-dlp failed to extract media: ERROR: upstream TLS handshake failed');
+    expect(dependencyMocks.execa).toHaveBeenCalledOnce();
+  });
+
+  it('retries a transient YouTube page reload failure with a fresh extraction process', async () => {
+    dependencyMocks.execa
+      .mockRejectedValueOnce({stderr: 'ERROR: [youtube] abcdefghijk: The page needs to be reloaded.'})
+      .mockResolvedValueOnce({stdout: VALID_MEDIA_RESPONSE});
+
+    await expect(getYouTubeMediaSource('abcdefghijk')).resolves.toMatchObject({
+      url: 'https://media.example/requested.webm',
+    });
+
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
+    const firstArgs = dependencyMocks.execa.mock.calls[0][1] as string[];
+    const fallbackArgs = dependencyMocks.execa.mock.calls[1][1] as string[];
+    expect(firstArgs).not.toContain('--extractor-args');
+    expect(fallbackArgs).toContain('--extractor-args');
+    expect(fallbackArgs).toContain('youtube:player_client=android');
+    expect(fallbackArgs.at(-1)).toBe(firstArgs.at(-1));
+  });
+
+  it('bounds repeated transient YouTube page reload failures', async () => {
+    dependencyMocks.execa.mockRejectedValue({
+      stderr: 'ERROR: [youtube] abcdefghijk: The page needs to be reloaded.',
+    });
+
+    await expect(getYouTubeMediaSource('abcdefghijk'))
+      .rejects.toThrow(
+        'yt-dlp failed to extract media: ERROR: [youtube] abcdefghijk: The page needs to be reloaded.',
+      );
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(3);
+  });
+
+
+  it('waits for the prior extractor to exit before retrying and preserves extraction flags', async () => {
+    const first = makeDeferred<{stdout: string}>();
+    dependencyMocks.execa.mockImplementationOnce(() => first.promise);
+    const pending = getYouTubeMediaSource('abcdefghijk');
+    await flushAsyncWork();
+    expect(dependencyMocks.execa).toHaveBeenCalledOnce();
+    first.reject({stderr: 'The page needs to be reloaded'});
+    await pending;
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
+    for (const call of dependencyMocks.execa.mock.calls) {
+      expect(call[1]).toEqual(expect.arrayContaining(['-f', 'bestaudio/best', '-S', 'proto:https', '--no-cache-dir']));
+      expect(call[2]).toEqual({timeout: 45_000});
+    }
+  });
+
+  it.each([false,true])('cleans the private cookie copy on fallback success/exhaustion (exhaust=%s)', async exhaust => {
+    const directory = await fs.mkdtemp(path.join(tmpdir(), 'muse-fallback-cookies-'));
+    const mounted = path.join(directory, 'source.txt');
+    await fs.writeFile(mounted, 'fixture-cookies');
+    process.env.YT_DLP_COOKIES_PATH = mounted;
+    let privatePath = '';
+    let attempts = 0;
+    dependencyMocks.execa.mockImplementation(async (_bin: string, args: string[]) => {
+      attempts++;
+      if (attempts === 1) {
+        privatePath = args[args.indexOf('--cookies') + 1];
+        expect(privatePath).not.toBe(mounted);
+        expect((await fs.stat(privatePath)).mode & 0o777).toBe(0o600);
+      } else {
+        expect(args).toContain('youtube:player_client=android');
+        expect(args).not.toContain('--cookies');
+      }
+      if (attempts === 1 || exhaust) throw {stderr: 'The page needs to be reloaded'};
+      return {stdout: VALID_MEDIA_RESPONSE};
+    });
+    try {
+      if (exhaust) await expect(getYouTubeMediaSource('abcdefghijk')).rejects.toThrow('The page needs to be reloaded');
+      else await getYouTubeMediaSource('abcdefghijk');
+      expect(attempts).toBe(exhaust ? 3 : 2);
+      await expect(fs.access(privatePath)).rejects.toMatchObject({code: 'ENOENT'});
+      expect(await fs.readFile(mounted, 'utf8')).toBe('fixture-cookies');
+    } finally {await fs.rm(directory, {recursive: true, force: true});}
+  });
+
+  it('does not read configured cookies for an explicit Android extraction', async () => {
+    process.env.YT_DLP_COOKIES_PATH = '/missing/never-read-cookie-source';
+    await expect(getYouTubeMediaSource('abcdefghijk', {playerClient: 'android'})).resolves.toHaveProperty('url');
+    expect(dependencyMocks.execa.mock.calls[0][1]).toContain('youtube:player_client=android');
+    expect(dependencyMocks.execa.mock.calls[0][1]).not.toContain('--cookies');
+  });
+
+  it('keeps the earlier fallback state when an old yt-dlp also rejects checked formats', async () => {
+    dependencyMocks.execa
+      .mockRejectedValueOnce({stderr: 'yt-dlp: error: no such option: --js-runtimes'})
+      .mockRejectedValueOnce({stderr: 'ERROR: Requested format is not available'})
+      .mockResolvedValueOnce({stdout: VALID_MEDIA_RESPONSE});
+
+    await expect(getYouTubeMediaSource('abcdefghijk')).resolves.toHaveProperty('url');
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(3);
+    const lastArgs = dependencyMocks.execa.mock.calls[2][1] as string[];
+    expect(lastArgs).not.toContain('--js-runtimes');
+    expect(lastArgs).toContain('youtube:player_client=android');
+    expect(lastArgs).toContain('--no-check-formats');
+    expect(lastArgs).not.toContain('--check-formats');
+  });
+
+  it('bounds combined fallbacks to one extraction loop', async () => {
+    dependencyMocks.execa
+      .mockRejectedValueOnce({stderr: 'yt-dlp: error: no such option: --js-runtimes'})
+      .mockRejectedValueOnce({stderr: 'ERROR: Requested format is not available'})
+      .mockRejectedValue({stderr: 'ERROR: [youtube] abcdefghijk: The page needs to be reloaded.'});
+
+    await expect(getYouTubeMediaSource('abcdefghijk')).rejects.toThrow('The page needs to be reloaded');
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(5);
+  });
+});

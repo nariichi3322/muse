@@ -311,53 +311,67 @@ export const updateYtDlp = async (): Promise<YtDlpUpdateResult> => {
   };
 };
 
-const extractMedia = async (url: string, playlistLimit?: number, useYouTubeCookies = true): Promise<YtDlpResponse & SoundCloudMetadata> => {
+const extractMedia = async (
+  url: string,
+  playlistLimit?: number,
+  useYouTubeCookies = true,
+  {playerClient: preferredPlayerClient}: {playerClient?: string} = {},
+): Promise<YtDlpResponse & SoundCloudMetadata> => {
   try {
     return await withTemporaryCookies(async cookiesPath => {
-      const args = [
-        '--dump-single-json',
-        ...(playlistLimit === undefined ? ['--no-playlist'] : ['--flat-playlist', '--playlist-end', String(playlistLimit)]),
-        // Listed media formats can still return 403; validate playback URLs before handing them to FFmpeg.
-        ...(playlistLimit === undefined ? ['--check-formats'] : []),
-        '--skip-download',
-        '--no-warnings',
-        '--no-cache-dir',
-        '--js-runtimes',
-        'node',
-        '-f',
-        'bestaudio/best',
-        '-S',
-        'proto:https',
-      ];
+      const execute = (useJsRuntime: boolean, playerClient: string | undefined, checkFormats: boolean) => {
+        const args = [
+          '--dump-single-json',
+          ...(playlistLimit === undefined ? ['--no-playlist'] : ['--flat-playlist', '--playlist-end', String(playlistLimit)]),
+          // Listed media formats can still return 403; validate playback URLs before handing them to FFmpeg.
+          ...(playlistLimit === undefined ? [checkFormats ? '--check-formats' : '--no-check-formats'] : []),
+          '--skip-download',
+          '--no-warnings',
+          '--no-cache-dir',
+          ...(useJsRuntime ? ['--js-runtimes', 'node'] : []),
+          ...(playerClient ? ['--extractor-args', `youtube:player_client=${playerClient}`] : []),
+          '-f',
+          'bestaudio/best',
+          '-S',
+          'proto:https',
+          ...(cookiesPath && !playerClient ? ['--cookies', cookiesPath] : []),
+          url,
+        ];
+        return execa(getExecutable(), args, {timeout: YT_DLP_EXTRACT_TIMEOUT_MS});
+      };
 
-      if (cookiesPath) {
-        args.push('--cookies', cookiesPath);
-      }
-
-      args.push(url);
-
+      // Every fallback flips one setting and keeps the others, so retries stay bounded instead of nesting.
+      let useJsRuntime = true;
+      let playerClient = preferredPlayerClient;
+      let checkFormats = true;
+      let pageReloadRetries = useYouTubeCookies ? 2 : 0;
       let stdout: string;
-      try {
-        ({stdout} = await execa(getExecutable(), args, {
-          timeout: YT_DLP_EXTRACT_TIMEOUT_MS,
-        }));
-      } catch (error: unknown) {
-        if (playlistLimit !== undefined
-          || !isExecaError(error)
-          || !/Requested format is not available/i.test(error.stderr ?? '')) {
-          throw error;
+      for (;;) {
+        try {
+          // Wait for process exit before starting another extraction.
+          // eslint-disable-next-line no-await-in-loop
+          ({stdout} = await execute(useJsRuntime, playerClient, checkFormats));
+          break;
+        } catch (error: unknown) {
+          const message = getExecaErrorMessage(error);
+          if (useJsRuntime && useYouTubeCookies && /no such option:\s*--js-runtimes\b/i.test(message)) {
+            useJsRuntime = false;
+            playerClient ??= 'android';
+          } else if (checkFormats && playlistLimit === undefined && /Requested format is not available/i.test(message)) {
+            // Format probes discard the underlying HTTP status. Resolve once without
+            // probing so FFmpeg can still distinguish deleted media from a temporary failure.
+            checkFormats = false;
+          } else if (pageReloadRetries > 0 && /the page needs to be reloaded/i.test(message)) {
+            pageReloadRetries--;
+            playerClient = preferredPlayerClient ?? 'android';
+          } else {
+            throw error;
+          }
         }
-
-        // Format probes discard the underlying HTTP status. Resolve once without
-        // probing so FFmpeg can still distinguish deleted media from a temporary failure.
-        const fallbackArgs = args.map(arg => arg === '--check-formats' ? '--no-check-formats' : arg);
-        ({stdout} = await execa(getExecutable(), fallbackArgs, {
-          timeout: YT_DLP_EXTRACT_TIMEOUT_MS,
-        }));
       }
 
       return JSON.parse(stdout) as YtDlpResponse & SoundCloudMetadata;
-    }, useYouTubeCookies);
+    }, useYouTubeCookies && !preferredPlayerClient);
   } catch (error: unknown) {
     if (isExecaError(error)) {
       const detail = error.stderr?.trim() ?? error.shortMessage ?? 'Unknown yt-dlp error';
@@ -394,8 +408,8 @@ const toMediaSource = (response: YtDlpResponse): YtDlpMediaSource => {
   };
 };
 
-export const getYouTubeMediaSource = async (videoIdOrUrl: string): Promise<YtDlpMediaSource> => (
-  toMediaSource(await extractMedia(toYouTubeWatchUrl(videoIdOrUrl)))
+export const getYouTubeMediaSource = async (videoIdOrUrl: string, options?: {playerClient?: string}): Promise<YtDlpMediaSource> => (
+  toMediaSource(await extractMedia(toYouTubeWatchUrl(videoIdOrUrl), undefined, true, options))
 );
 
 export const getSoundCloudMetadata = async (url: string, playlistLimit: number): Promise<SoundCloudMetadata> => (
