@@ -389,6 +389,31 @@ describe('listening history through real Player transitions', () => {
 
 });
 
+describe('listening history around live stall recovery', () => {
+  const makeLive = (title: string) => ({...makeSong(title), isLive: true});
+
+  beforeEach(() => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+  });
+
+  it('keeps one playing record while the same live entry is replayed', async () => {
+    const {player, session, finishTrack} = makeHarness(makeLive('Live'), makeSong('Next'));
+    Object.assign(player, {isStillLive: async () => true});
+    await player.play();
+    await finishTrack();
+    expect(player.getCurrent()?.title).toBe('Live');
+    expect(session.snapshot()?.entries.map(entry => [entry.title, entry.status])).toEqual([['Live', 'playing']]);
+  });
+
+  it('completes the live record only once the broadcast has ended', async () => {
+    const {player, session, finishTrack} = makeHarness(makeLive('Live'), makeSong('Next'));
+    Object.assign(player, {isStillLive: async () => false});
+    await player.play();
+    await finishTrack();
+    expect(session.snapshot()?.entries.map(entry => [entry.title, entry.status])).toEqual([['Live', 'completed'], ['Next', 'playing']]);
+  });
+});
+
 describe('public session message retries', () => {
   beforeEach(() => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);

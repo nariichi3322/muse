@@ -18,7 +18,7 @@ const start = async (live: boolean) => {
   const player = new Player({} as never, 'gap-guild');
   const connection = {state: {status: 'ready'}, destroy: vi.fn(), setSpeaking: vi.fn(), prepareAudioPacket: vi.fn(), dispatchAudio: vi.fn(), subscribe(audio: any) {audio.subscribe(connection);}};
   player.voiceConnection = connection as never;
-  Object.assign(player, {ensureVoiceConnectionReady: vi.fn().mockResolvedValue(connection), getStream: vi.fn().mockResolvedValue(source), createAudioStream: () => resource});
+  Object.assign(player, {ensureVoiceConnectionReady: vi.fn().mockResolvedValue(connection), getStream: vi.fn().mockResolvedValue(source), createAudioStream: () => resource, isStillLive: async () => false});
   player.add({title: 'Gap source', artist: 'Artist', url: 'abcdefghijk', length: 1200, offset: 0, playlist: null, isLive: live, thumbnailUrl: null, source: MediaSource.Youtube, addedInChannelId: 'text', requestedBy: 'user'});
   source.push(Buffer.from([0xf8, 0xff, 0xfe]));
   await player.play();

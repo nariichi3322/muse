@@ -26,7 +26,7 @@ export const sanitizePlaybackError = (error: unknown): string => {
 };
 
 export const logPlaybackDiagnostic = (
-  event: 'ffmpeg-end' | 'ffmpeg-error' | 'audio-idle' | 'disconnect',
+  event: 'ffmpeg-end' | 'ffmpeg-error' | 'audio-idle' | 'live-stall-recovery' | 'disconnect',
   details: PlaybackDiagnosticDetails,
 ): void => {
   console.info('Playback diagnostic', {

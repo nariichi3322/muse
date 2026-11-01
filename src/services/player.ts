@@ -50,6 +50,8 @@ const MAX_MEDIA_AVAILABILITY_WAIT_MS = 60_000;
 // Fresh YouTube URLs can return 403 for several seconds before the same URL starts working.
 const MEDIA_FORBIDDEN_RETRY_DELAYS_MS = [5_000, 10_000];
 const YOUTUBE_FORBIDDEN_RETRY_DELAYS_MS = [5_000];
+// Bounds live-stall replays of one queue entry so a stream that keeps stalling still advances.
+const LIVE_STALL_RECOVERY_INTERVAL_MS = 60_000;
 const PREFETCH_LEAD_SECONDS = 60;
 const PREFETCH_MAX_AGE_MS = 10 * 60 * 1000;
 const VOICE_CONNECTION_ATTEMPTS = 3;
@@ -153,6 +155,7 @@ export default class {
   private readonly pendingAudioWaits = new Map<PlaybackAttemptToken, AbortController>();
   private readonly programmaticallyStoppedAudioPlayers = new WeakSet<AudioPlayer>();
   private playPositionInterval: NodeJS.Timeout | undefined;
+  private lastLiveStallRecovery?: {queueEntryId: number; at: number};
   private playingMessage?: PlayingMessageState;
   private secondsSincePlayingMessageUpdate = 0;
   private readonly playingMessageUpdateIntervalSeconds: number;
@@ -1603,22 +1606,68 @@ export default class {
     }
   }
 
+  /**
+   * A live HLS playlist can stop listing segments past the missed-frame limit.
+   * Decides whether to replay the entry with a fresh manifest, or that a newer
+   * action made this Idle stale while the live check ran.
+   */
+  private async checkLiveStall(newState: AudioPlayerState): Promise<'replay' | 'stale' | 'continue'> {
+    const current = this.getCurrent();
+    const queueEntryId = this.getCurrentQueueEntryId();
+    const recovery = this.lastLiveStallRecovery;
+    if (newState.status !== AudioPlayerStatus.Idle || this.status !== STATUS.PLAYING
+      || !current?.isLive || queueEntryId === null
+      || (recovery?.queueEntryId === queueEntryId && Date.now() - recovery.at < LIVE_STALL_RECOVERY_INTERVAL_MS)) {
+      return 'continue';
+    }
+
+    this.lastLiveStallRecovery = {queueEntryId, at: Date.now()};
+    const attempt = this.playbackAttempts.latest();
+    const live = await this.isStillLive(current).catch(() => false);
+    // Pause, resume, skip, or stop during the check owns the player now, whatever the result.
+    if (!this.playbackAttempts.isLatest(attempt) || this.status !== STATUS.PLAYING
+      || this.getCurrentQueueEntryId() !== queueEntryId) {
+      return 'stale';
+    }
+
+    return live ? 'replay' : 'continue';
+  }
+
+  private async isStillLive(song: QueuedSong): Promise<boolean> {
+    return (await this.fetchMediaSource(song)).isLive;
+  }
+
   private async onAudioPlayerIdle(_oldState: AudioPlayerState, newState: AudioPlayerState): Promise<void> {
-    if (newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
+    // Rechecked after each await: a control action can change the status meanwhile.
+    const isNaturalEnd = () => newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING;
+    if (isNaturalEnd()) {
       logPlaybackDiagnostic('audio-idle', {...this.getPlaybackDiagnostics(), audioState: newState.status});
+    }
+
+    const liveStall = await this.checkLiveStall(newState);
+    if (liveStall === 'stale') {
+      return;
+    }
+
+    if (liveStall === 'replay') {
+      logPlaybackDiagnostic('live-stall-recovery', this.getPlaybackDiagnostics());
+      // The same entry keeps its open history record.
+      await this.play();
+      return;
+    }
+
+    if (isNaturalEnd()) {
       this.listeningSession?.endTrack('completed');
     }
 
     // Automatically advance queued song at end
-    if (this.loopCurrentSong && !this.getCurrent()?.isLive
-      && newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
+    if (this.loopCurrentSong && !this.getCurrent()?.isLive && isNaturalEnd()) {
       await this.seek(0);
       return;
     }
 
     // Automatically re-add current song to queue
-    if (this.loopCurrentQueue && !this.getCurrent()?.isLive
-      && newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
+    if (this.loopCurrentQueue && !this.getCurrent()?.isLive && isNaturalEnd()) {
       const currentSong = this.getCurrent();
 
       if (currentSong) {
@@ -1628,7 +1677,7 @@ export default class {
       }
     }
 
-    if (newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
+    if (isNaturalEnd()) {
       if (!this.canGoForward(1)) {
         await this.finishQueue();
         return;

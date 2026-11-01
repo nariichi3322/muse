@@ -1013,3 +1013,160 @@ describe('live idle diagnostic', () => {
     vi.restoreAllMocks();
   });
 });
+
+describe('live stall recovery', () => {
+  const setup = (stillLive: () => Promise<boolean>) => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const {getStream, player} = makeReadyPlayer();
+    const isStillLive = vi.fn(stillLive);
+    Object.assign(player, {isStillLive});
+    const live = {...makeQueuedSong('Live'), url: 'abcdefghijk', isLive: true};
+    const next = makeQueuedSong('Next');
+    player.add(live);
+    player.add(next);
+    return {getStream, isStillLive, live, next, player};
+  };
+
+  const idle = async (player: Player) => getPrivatePlayer(player).onAudioPlayerIdle({status: 'playing'}, {status: 'idle'});
+  const deferredLive = () => {
+    let resolve!: (live: boolean) => void;
+    const check = async () => new Promise<boolean>(done => {
+      resolve = done;
+    });
+    return {check, resolve: (live: boolean) => resolve(live)};
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('replays the same live entry when the stream is still live after a natural Idle', async () => {
+    const {getStream, isStillLive, live, next, player} = setup(async () => true);
+    const log = vi.mocked(console.info);
+    await player.play();
+    const entryId = player.getCurrentQueueEntryId();
+
+    await idle(player);
+
+    expect(isStillLive).toHaveBeenCalledWith(live);
+    expect(player.getCurrent()).toBe(live);
+    expect(player.getCurrentQueueEntryId()).toBe(entryId);
+    expect(player.getQueue()).toEqual([next]);
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(getStream).toHaveBeenCalledTimes(2);
+    expect(getStream).toHaveBeenLastCalledWith(live, expect.anything(), expect.objectContaining({song: live}));
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'live-stall-recovery', isLive: true}));
+  });
+
+  it('advances when the stream is no longer live', async () => {
+    const {next, player} = setup(async () => false);
+    await player.play();
+    await idle(player);
+    expect(player.getCurrent()).toBe(next);
+  });
+
+  it('advances when the live check fails', async () => {
+    const {next, player} = setup(async () => {
+      throw new Error('yt-dlp failed');
+    });
+    await player.play();
+    await idle(player);
+    expect(player.getCurrent()).toBe(next);
+  });
+
+  it('recovers the same entry at most once per minute so a dead stream cannot loop', async () => {
+    const {isStillLive, live, next, player} = setup(async () => true);
+    await player.play();
+    await idle(player);
+    expect(player.getCurrent()).toBe(live);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await idle(player);
+    expect(isStillLive).toHaveBeenCalledOnce();
+    expect(player.getCurrent()).toBe(next);
+  });
+
+  it('recovers again once a minute has passed', async () => {
+    const {getStream, live, player} = setup(async () => true);
+    await player.play();
+    await idle(player);
+    await vi.advanceTimersByTimeAsync(61_000);
+    await idle(player);
+    expect(player.getCurrent()).toBe(live);
+    expect(getStream).toHaveBeenCalledTimes(3);
+  });
+
+  it('still recovers a different live entry within a minute of another recovery', async () => {
+    const {isStillLive, player} = setup(async () => true);
+    const other = {...makeQueuedSong('Other live'), url: 'lmnopqrstuv', isLive: true};
+    player.add(other);
+    await player.play();
+    await idle(player);
+    await player.forward(1);
+    await player.forward(1);
+    expect(player.getCurrent()).toBe(other);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await idle(player);
+    expect(isStillLive).toHaveBeenCalledTimes(2);
+    expect(player.getCurrent()).toBe(other);
+    expect(player.status).toBe(STATUS.PLAYING);
+  });
+
+  it.each([true, false])('drops a stale Idle after a skip during the live check (live=%s)', async stillLive => {
+    const check = deferredLive();
+    const {getStream, next, player} = setup(check.check);
+    await player.play();
+    const pending = idle(player);
+    await player.forward(1);
+    check.resolve(stillLive);
+    await pending;
+    expect(player.getCurrent()).toBe(next);
+    expect(getStream).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])('drops a stale Idle after pause and resume of the same entry during the live check (live=%s)', async stillLive => {
+    const check = deferredLive();
+    const {getStream, live, player} = setup(check.check);
+    await player.play();
+    const pending = idle(player);
+    player.pause();
+    await player.play();
+    const startsBeforeCheck = getStream.mock.calls.length;
+    check.resolve(stillLive);
+    await pending;
+    expect(player.getCurrent()).toBe(live);
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(getStream).toHaveBeenCalledTimes(startsBeforeCheck);
+  });
+
+  it.each([true, false])('drops a stale Idle after stop during the live check (live=%s)', async stillLive => {
+    const check = deferredLive();
+    const {getStream, player} = setup(check.check);
+    await player.play();
+    const pending = idle(player);
+    player.stop();
+    check.resolve(stillLive);
+    await pending;
+    expect(player.getCurrent()).toBeNull();
+    expect(player.voiceConnection).toBeNull();
+    expect(getStream).toHaveBeenCalledOnce();
+  });
+
+  it('never checks a non-live song', async () => {
+    const {player} = makeReadyPlayer();
+    const isStillLive = vi.fn(async () => true);
+    Object.assign(player, {isStillLive});
+    const after = makeQueuedSong('After');
+    player.add(makeQueuedSong('Vod'));
+    player.add(after);
+    await player.play();
+    await idle(player);
+    expect(isStillLive).not.toHaveBeenCalled();
+    expect(player.getCurrent()).toBe(after);
+  });
+});
