@@ -2475,3 +2475,76 @@ describe('YouTube FFmpeg startup HTTP 403 fallback', () => {
     expect(current.isLive).toBe(false);
   });
 });
+
+describe('live HLS start index', () => {
+  const song = (overrides: Partial<QueuedSong> = {}): QueuedSong => ({title: 'Media', artist: 'Artist', url: 'abcdefghijk', length: 0, offset: 0, playlist: null, isLive: false, thumbnailUrl: null, source: MediaSource.Youtube, addedInChannelId: 'text', requestedBy: 'user', ...overrides});
+  const media = (extra: object) => ({stdout: JSON.stringify({url: 'https://media.example/live.m3u8', ...extra})});
+  const startIndex = ['-live_start_index', '-8'];
+  const inputOptionsFor = async (input: QueuedSong) => {
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    const createReadStream = vi.fn().mockResolvedValue(new PassThrough());
+    Object.assign(player, {createReadStream});
+    (await (player as unknown as {getStream(input: QueuedSong): Promise<Readable>}).getStream(input)).destroy();
+    return (createReadStream.mock.calls[0][0] as {ffmpegInputOptions?: string[]}).ffmpegInputOptions;
+  };
+
+  it('exposes the yt-dlp download protocol', async () => {
+    dependencyMocks.execa.mockResolvedValueOnce({stdout: JSON.stringify({requested_downloads: [{url: 'https://media.example/live.m3u8', protocol: 'm3u8_native'}], is_live: true})});
+    await expect(getYouTubeMediaSource('abcdefghijk')).resolves.toMatchObject({protocol: 'm3u8_native'});
+  });
+
+  it.each([
+    ['live m3u8_native', {is_live: true, protocol: 'm3u8_native'}, true],
+    ['live m3u8', {is_live: true, protocol: 'm3u8'}, true],
+    ['VOD m3u8', {is_live: false, protocol: 'm3u8_native'}, false],
+    ['live https', {is_live: true, protocol: 'https'}, false],
+    ['live without protocol', {is_live: true}, false],
+  ] as const)('starts eight segments back only for %s', async (_name, extra, expected) => {
+    dependencyMocks.execa.mockResolvedValueOnce(media(extra));
+    const options = await inputOptionsFor(song());
+    expect(options).toEqual(expected ? expect.arrayContaining(startIndex) : expect.not.arrayContaining(['-live_start_index']));
+  });
+
+  it('starts SoundCloud live HLS eight segments back too', async () => {
+    dependencyMocks.execa.mockResolvedValueOnce(media({is_live: true, protocol: 'm3u8_native'}));
+    expect(await inputOptionsFor(song({source: MediaSource.SoundCloud, url: 'https://soundcloud.com/artist/live'}))).toEqual(expect.arrayContaining(startIndex));
+  });
+
+  it('leaves a user-supplied HLS URL on the default real-time input', async () => {
+    expect(await inputOptionsFor(song({source: MediaSource.HLS, url: 'https://media.example/user.m3u8', isLive: true}))).toBeUndefined();
+    expect(dependencyMocks.execa).not.toHaveBeenCalled();
+  });
+
+  it('applies the start index to the Android source after a YouTube 403', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    dependencyMocks.execa.mockResolvedValueOnce(media({is_live: false, protocol: 'https', url: 'https://media.example/first.webm'})).mockResolvedValueOnce(media({is_live: true, protocol: 'm3u8_native'}));
+    const forbidden = () => makeFfmpegCommand({startupError: new Error('Server returned 403 Forbidden')});
+    dependencyMocks.ffmpeg.mockImplementationOnce(forbidden).mockImplementationOnce(forbidden).mockImplementationOnce(makeFfmpegCommand);
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    const stream = await (player as unknown as {getStream(input: QueuedSong): Promise<Readable>}).getStream(song({length: 3600}));
+    const commands = dependencyMocks.ffmpeg.mock.results.map(result => result.value as ReturnType<typeof makeFfmpegCommand>);
+    expect(commands[0].inputOptions.mock.calls[0][0]).not.toContain('-live_start_index');
+    expect(commands[2].inputOptions.mock.calls[0][0]).toEqual(expect.arrayContaining(startIndex));
+    stream.destroy();
+  });
+
+  it('applies the start index when a stalled live stream is replayed', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    dependencyMocks.createAudioPlayer.mockImplementation(() => ({
+      state: {status: 'playing'}, listeners: vi.fn(() => []), on: vi.fn(), play: vi.fn(), pause: vi.fn(), stop: vi.fn(),
+    }));
+    dependencyMocks.createAudioResource.mockImplementation((sourceStream: Readable) => ({sourceStream, volume: {setVolume: vi.fn()}}));
+    dependencyMocks.execa.mockResolvedValue(media({is_live: true, protocol: 'm3u8_native'}));
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection().connection as never;
+    const createReadStream = vi.fn(async () => new PassThrough());
+    Object.assign(player, {createReadStream, isStillLive: async () => true});
+    player.add(song());
+    await player.play();
+    await (player as unknown as {onAudioPlayerIdle(oldState: object, newState: object): Promise<void>}).onAudioPlayerIdle({status: 'playing'}, {status: 'idle'});
+    expect(createReadStream).toHaveBeenCalledTimes(2);
+    expect((createReadStream.mock.calls[1] as unknown as [{ffmpegInputOptions: string[]}])[0].ffmpegInputOptions).toEqual(expect.arrayContaining(startIndex));
+    player.disconnect();
+  });
+});

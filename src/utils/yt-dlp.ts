@@ -38,6 +38,8 @@ export interface YtDlpMediaSource {
   readonly url: string;
   readonly headers: Record<string, string>;
   readonly isLive: boolean;
+  // Transfer protocol yt-dlp chose, such as https or m3u8_native.
+  readonly protocol?: string;
   // Unix seconds before which the site rejects the URL (yt-dlp sleeps until then before downloading).
   readonly availableAt?: number;
 }
@@ -404,6 +406,7 @@ const toMediaSource = (response: YtDlpResponse): YtDlpMediaSource => {
     url: download.url,
     headers: normalizeHeaders(download.http_headers ?? response.http_headers),
     isLive: Boolean(response.is_live ?? (response.live_status === 'is_live')),
+    protocol: download.protocol ?? response.protocol,
     availableAt: download.available_at ?? response.available_at,
   };
 };

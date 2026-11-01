@@ -1314,6 +1314,10 @@ export default class {
         '-reconnect_delay_max',
         '5',
         ...this.buildFfmpegHeaderOptions(mediaSource.headers),
+        // Start 8 segments (about 16 s) behind the live edge, so a playlist that stops
+        // updating for a while drains this buffer instead of going silent. The option
+        // belongs to the HLS demuxer; FFmpeg refuses to open other inputs with it.
+        ...(mediaSource.isLive && mediaSource.protocol?.startsWith('m3u8') ? ['-live_start_index', '-8'] : []),
         ...this.getRangeInputOptions(song, options),
       ],
       cache,
