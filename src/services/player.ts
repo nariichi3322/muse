@@ -40,6 +40,7 @@ import {buildPlayingMessageEmbed} from '../utils/build-embed.js';
 import {getSoundCloudMediaSource, getYouTubeMediaSource, YtDlpMediaUnavailableError, type YtDlpMediaSource} from '../utils/yt-dlp.js';
 import {Setting} from '@prisma/client';
 import {DEFAULT_PLAYING_MESSAGE_UPDATE_INTERVAL_SECONDS} from '../utils/constants.js';
+import {logPlaybackDiagnostic, sanitizePlaybackError, type PlaybackDiagnosticDetails, type PlaybackStopReason} from '../utils/playback-diagnostics.js';
 
 export {DEFAULT_VOLUME, MediaSource, STATUS};
 export type {AgeRestrictedFallbackResolver, PlayerEvents, QueuedPlaylist, QueuedSong, SongMetadata};
@@ -53,15 +54,7 @@ const PREFETCH_MAX_AGE_MS = 10 * 60 * 1000;
 const VOICE_CONNECTION_ATTEMPTS = 3;
 const VOICE_CONNECTION_ATTEMPT_TIMEOUT_MS = 20_000;
 
-const sanitizeFfmpegError = (error: unknown) => {
-  const detail = error instanceof Error ? error.message : String(error);
-
-  return detail
-    .replace(/https?:\/\/\S+/gi, '[media URL]')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 500);
-};
+const sanitizeFfmpegError = sanitizePlaybackError;
 
 const getMediaIdentifierForLog = (song: QueuedSong) => (
   song.source === MediaSource.Youtube && /^[\w-]{11}$/.test(song.url)
@@ -103,6 +96,15 @@ const getFfmpegStartupError = (error: unknown) => {
 };
 
 type PlayerPlaybackAttemptContext = PlaybackAttemptContext<QueuedSong, VoiceConnection>;
+
+interface PlaybackReadStreamOptions {
+  url: string;
+  cacheKey: string;
+  ffmpegInputOptions?: string[];
+  cache?: boolean;
+  diagnostics: PlaybackDiagnosticDetails;
+}
+
 export type PlayingMessageTerminalState = 'finished' | 'stopped' | 'disconnected';
 type PlayingMessageUpdater = (terminalState?: PlayingMessageTerminalState) => Promise<void>;
 type PlayingMessageState = {
@@ -233,7 +235,11 @@ export default class {
     return voiceConnection;
   }
 
-  disconnect(reason: 'disconnected' | 'stopped' = 'disconnected'): void {
+  disconnect(reason: PlaybackStopReason = 'manual-disconnect'): void {
+    if (this.voiceConnection) {
+      logPlaybackDiagnostic('disconnect', {...this.getPlaybackDiagnostics(), reason});
+    }
+
     this.voiceConnectionGeneration++;
     this.pendingConnection = undefined;
     this.prefetchedMedia = undefined;
@@ -259,9 +265,10 @@ export default class {
       this.hasRegisteredVoiceActivityListener = false;
     }
 
-    this.listeningSession?.finish(reason);
+    const endReason = reason === 'stopped' ? 'stopped' : 'disconnected';
+    this.listeningSession?.finish(endReason);
     if (this.playingMessage?.keepAfterFinish) {
-      this.playingMessage.terminalState = reason;
+      this.playingMessage.terminalState = endReason;
       this.requestPlayingMessageUpdate();
     }
   }
@@ -685,7 +692,7 @@ export default class {
       this.hasRegisteredVoiceActivityListener = false;
 
       voiceConnection.on('error', error => {
-        console.error(`Voice connection error for guild ${this.guildId}:`, error);
+        console.error(`Voice connection error for guild ${this.guildId}:`, sanitizePlaybackError(error));
       });
 
       const stateTransitions = [voiceConnection.state.status];
@@ -972,7 +979,7 @@ export default class {
     if (error instanceof YtDlpMediaUnavailableError
       || error instanceof FfmpegMediaUnavailableError
       || isGone) {
-      const detail = error instanceof Error ? error.message : 'media returned HTTP 410';
+      const detail = sanitizePlaybackError(error instanceof Error ? error : 'media returned HTTP 410');
       console.warn(`Skipping unplayable track for guild ${this.guildId} (${getMediaIdentifierForLog(playback.song)}): ${detail}`);
       await this.advancePastUnplayableTrack();
       return;
@@ -1007,7 +1014,7 @@ export default class {
     }
 
     if (song.source === MediaSource.HLS) {
-      return this.createReadStream({url: song.url, cacheKey: song.url});
+      return this.createReadStream({url: song.url, cacheKey: song.url, diagnostics: this.getPlaybackDiagnostics(song)});
     }
 
     return this.getCachedOrRemoteStream(song, options, playback);
@@ -1083,6 +1090,7 @@ export default class {
       cacheKey,
       ffmpegInputOptions,
       cache: shouldCacheVideo,
+      diagnostics: this.getPlaybackDiagnostics(song),
     };
 
     try {
@@ -1295,7 +1303,7 @@ export default class {
         }
 
         void this.onAudioPlayerIdle(oldState, newState).catch(error => {
-          console.error(`Audio player idle handler failed for guild ${this.guildId}:`, error);
+          console.error(`Audio player idle handler failed for guild ${this.guildId}:`, sanitizeFfmpegError(error));
         });
       });
     }
@@ -1306,7 +1314,7 @@ export default class {
       isCurrent: candidate => this.voiceConnection === candidate,
       dispose: candidate => {
         if (this.voiceConnection === candidate) {
-          this.disconnect();
+          this.disconnect('voice-recovery-exhausted');
         } else {
           destroyVoiceConnection(candidate);
         }
@@ -1373,7 +1381,7 @@ export default class {
       queueEntryVersion,
       connection,
     );
-    console.warn(`Trying audio fallback for age-restricted YouTube track in guild ${this.guildId}: ${song.url} -> ${replacement.url}`);
+    console.warn(`Trying audio fallback for age-restricted YouTube track in guild ${this.guildId}: ${getMediaIdentifierForLog(song)} -> ${getMediaIdentifierForLog(replacement)}`);
 
     try {
       await this.playWithAttempt(attempt, false);
@@ -1390,6 +1398,7 @@ export default class {
 
   private async onAudioPlayerIdle(_oldState: AudioPlayerState, newState: AudioPlayerState): Promise<void> {
     if (newState.status === AudioPlayerStatus.Idle && this.status === STATUS.PLAYING) {
+      logPlaybackDiagnostic('audio-idle', {...this.getPlaybackDiagnostics(), audioState: newState.status});
       this.listeningSession?.endTrack('completed');
     }
 
@@ -1453,10 +1462,23 @@ export default class {
         // Make sure we are not accidentally playing
         // when disconnecting
         if (this.status === STATUS.IDLE) {
-          this.disconnect();
+          this.disconnect('queue-empty-timeout');
         }
       }, secondsToWaitAfterQueueEmpties * 1000);
     }
+  }
+
+  private getPlaybackDiagnostics(song = this.getCurrent()): PlaybackDiagnosticDetails {
+    return {
+      guildId: this.guildId,
+      queueEntryId: song === this.getCurrent() ? this.getCurrentQueueEntryId() ?? undefined : undefined,
+      mediaId: song ? (song.source === MediaSource.Youtube && /^[\w-]{11}$/.test(song.url) ? song.url : hasha(song.url).slice(0, 16)) : undefined,
+      isLive: song?.isLive,
+      positionSeconds: this.positionInSeconds,
+      resourcePlaybackDurationMs: this.audioResource?.playbackDuration,
+      audioState: this.audioPlayer?.state?.status,
+      voiceState: this.voiceConnection?.state.status,
+    };
   }
 
   private buildFfmpegHeaderOptions(headers: Record<string, string>) {
@@ -1487,7 +1509,7 @@ export default class {
   }
 
   private async createRemoteReadStream(
-    options: {url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean},
+    options: PlaybackReadStreamOptions,
     isCurrent: () => boolean,
   ): Promise<Readable | null> {
     for (const delayMs of MEDIA_FORBIDDEN_RETRY_DELAYS_MS) {
@@ -1518,7 +1540,18 @@ export default class {
     return isCurrent() ? this.createReadStream(options) : null;
   }
 
-  private async createReadStream(options: {url: string; cacheKey: string; ffmpegInputOptions?: string[]; cache?: boolean}): Promise<Readable> {
+  private async createReadStream(options: PlaybackReadStreamOptions): Promise<Readable> {
+    const {diagnostics} = options;
+    const logFfmpeg = (event: 'ffmpeg-end' | 'ffmpeg-error', error?: unknown) => {
+      const current = diagnostics.queueEntryId !== undefined && diagnostics.queueEntryId === this.getCurrentQueueEntryId();
+      logPlaybackDiagnostic(event, {
+        ...diagnostics,
+        positionSeconds: current ? this.positionInSeconds : diagnostics.positionSeconds,
+        resourcePlaybackDurationMs: current ? this.audioResource?.playbackDuration : undefined,
+        error,
+      });
+    };
+
     return new Promise((resolve, reject) => {
       const capacitor = new WriteStream();
       const startupProbeStream = capacitor.createReadStream();
@@ -1610,6 +1643,7 @@ export default class {
       };
 
       const onFfmpegEnd = () => {
+        logFfmpeg('ffmpeg-end');
         ffmpegEnded = true;
         finalizeCacheWriteIfComplete();
         if (startupProbeStream.readableEnded) {
@@ -1644,6 +1678,7 @@ export default class {
             return;
           }
 
+          logFfmpeg('ffmpeg-error', error);
           if (!startupSettled) {
             rejectStartup(getFfmpegStartupError(error));
             return;
@@ -1688,11 +1723,10 @@ export default class {
       stream.pipe(capacitor);
 
       returnedStream.on('close', () => {
+        hasReturnedStreamClosed = true;
         if (!options.cache) {
           stream.kill('SIGKILL');
         }
-
-        hasReturnedStreamClosed = true;
       });
     });
   }

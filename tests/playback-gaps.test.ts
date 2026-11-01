@@ -831,7 +831,7 @@ describe('CTRL-20 audio-idle advance preservation', () => {
 
     await expect(logged).resolves.toEqual([
       `Audio player idle handler failed for guild ${GUILD_ID}:`,
-      idleError,
+      'natural advance failed',
     ]);
     expect(consoleError).toHaveBeenCalledOnce();
   });
@@ -993,5 +993,22 @@ describe('initial audio preparation', () => {
 
     expect(fileCache.getEntryFor).not.toHaveBeenCalled();
     expect(dependencyMocks.execa).not.toHaveBeenCalled();
+  });
+});
+
+describe('live idle diagnostic', () => {
+  it('records unknown Idle with media identity and playback position', async () => {
+    vi.useFakeTimers();
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const {player} = makeReadyPlayer();
+    player.add({...makeQueuedSong('Live'), url: 'abcdefghijk', isLive: true});
+    await player.play();
+    await vi.advanceTimersByTimeAsync(2_000);
+    getPrivatePlayer(player).audioPlayer!.emit('idle', {status: 'playing'}, {status: 'idle'});
+    await flushAsyncWork();
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'audio-idle', isLive: true, mediaId: 'abcdefghijk', reason: 'unknown', positionSeconds: 2}));
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 });

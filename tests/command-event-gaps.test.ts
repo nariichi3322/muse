@@ -324,3 +324,50 @@ describe('stale listener departure events', () => {
     expect(player.disconnect).not.toHaveBeenCalled();
   });
 });
+
+describe('disconnect reason diagnostics', () => {
+  it('records a manual disconnect', () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const player = new Player({} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection() as never;
+    player.disconnect();
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'disconnect', reason: 'manual-disconnect', guildId: GUILD_ID}));
+  });
+
+  it('keeps the listening session end reason while logging the stop reason', () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const session = {finish: vi.fn(), endTrack: vi.fn()};
+    const player = new Player({} as never, GUILD_ID, undefined, undefined, session as never);
+    player.voiceConnection = makeVoiceConnection() as never;
+    player.stop();
+    expect(session.finish).toHaveBeenLastCalledWith('stopped');
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'disconnect', reason: 'stopped'}));
+    player.voiceConnection = makeVoiceConnection() as never;
+    player.disconnect('no-listeners');
+    expect(session.finish).toHaveBeenLastCalledWith('disconnected');
+  });
+
+  it('records the 30-second queue timeout without an error signal', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const player = new Player({} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection() as never;
+    mocks.getGuildSettings.mockResolvedValue({secondsToWaitAfterQueueEmpties: 30});
+    await getPrivateState(player).finishQueue();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(log).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'disconnect', reason: 'queue-empty-timeout'}));
+  });
+
+  it.each([false, true])('passes an explicit listener departure reason (missing channel=%s)', async missing => {
+    const {player} = installVoiceEventPlayer();
+    const oldState = makeVoiceEventState(VOICE_CHANNEL_ID, makeMembers(true));
+    const newState = makeVoiceEventState(null, makeMembers(true));
+    if (missing) {
+      newState.guild.channels.cache.clear();
+    }
+
+    await handleVoiceStateUpdate(oldState, newState);
+    expect(player.disconnect).toHaveBeenCalledWith(missing ? 'channel-unavailable' : 'no-listeners');
+  });
+});

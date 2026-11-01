@@ -194,6 +194,7 @@ const makeFfmpegCommand = ({deferProcessResult = false, emptyOutput = false, han
       }
       return destination;
     }),
+    triggerEnd: () => handlers.get('end')?.(),
     triggerError: (error: Error) => handlers.get('error')?.(error),
     triggerStart: () => handlers.get('start')?.(),
   };
@@ -2071,5 +2072,55 @@ describe('bounded media cache identity', () => {
     entries.set(fileCache.getEntryFor.mock.calls[1][0], {path: '/cache/complete.webm', generation: 'full'});
     (await getStream({...song, length: 180}, {seek: 60, to: 180})).destroy();
     expect(createReadStream).toHaveBeenLastCalledWith(expect.objectContaining({url: '/cache/complete.webm', ffmpegInputOptions: ['-ss', '60', '-to', '180']}));
+  });
+});
+
+describe('FFmpeg termination diagnostics', () => {
+  const makeSong = (url = 'abcdefghijk'): QueuedSong => ({title: 'Live', artist: 'Artist', url, length: 3600, offset: 0, playlist: null, isLive: true, thumbnailUrl: null, source: MediaSource.Youtube, addedInChannelId: 'text', requestedBy: 'requester'});
+  const getStream = async (player: Player, song: QueuedSong) => (player as unknown as {
+    getStream(input: QueuedSong): Promise<Readable>;
+  }).getStream(song);
+
+  it('attributes an old normal end to its original queue entry and keeps the reason unknown', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    dependencyMocks.ffmpeg.mockImplementation(() => makeFfmpegCommand({deferProcessResult: true}));
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    const song = makeSong();
+    player.add(song);
+    player.add(makeSong('lmnopqrstuv'));
+    const entry = player.getCurrentQueueEntryId();
+    const stream = await getStream(player, song);
+    player.manualForward(1);
+    (dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>).triggerEnd();
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'ffmpeg-end', queueEntryId: entry, mediaId: 'abcdefghijk', reason: 'unknown'}));
+    stream.destroy();
+  });
+
+  it('records startup failure but suppresses synchronous errors from an intentional reader kill', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    player.add(makeSong());
+    dependencyMocks.ffmpeg.mockImplementationOnce(() => makeFfmpegCommand({startupError: new Error('HTTP 403 https://media.example/?token=secret')}));
+    await expect(getStream(player, player.getCurrent()!)).rejects.toBeInstanceOf(FfmpegStartupError);
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'ffmpeg-error'}));
+    expect(JSON.stringify(log.mock.calls)).not.toContain('token=secret');
+    log.mockClear();
+    dependencyMocks.ffmpeg.mockImplementationOnce(() => makeFfmpegCommand({deferProcessResult: true}));
+    const stream = await getStream(player, player.getCurrent()!);
+    const command = dependencyMocks.ffmpeg.mock.results.at(-1)!.value as ReturnType<typeof makeFfmpegCommand>;
+    command.kill.mockImplementation(() => command.triggerError(new Error('intentional SIGKILL')));
+    stream.destroy();
+    await flushAsyncWork();
+    expect(log).not.toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'ffmpeg-error'}));
+  });
+
+  it('records voice recovery exhaustion for the owned connection', async () => {
+    const log = vi.spyOn(console, 'info').mockImplementation(() => {});
+    dependencyMocks.entersState.mockRejectedValue(new Error('recovery timed out'));
+    const {connection} = makeVoiceConnection({state: {status: 'disconnected', reason: 'websocket-close', closeCode: 4014}});
+    const player = new Player({} as never, GUILD_ID);
+    player.voiceConnection = connection as never;
+    await getPrivatePlayer(player).onVoiceConnectionDisconnect(connection);
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({event: 'disconnect', reason: 'voice-recovery-exhausted'}));
   });
 });
