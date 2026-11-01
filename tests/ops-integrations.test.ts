@@ -1009,7 +1009,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     stream.destroy();
   });
 
-  it('surfaces a persistent 403 as a startup error after bounded retries', async () => {
+  it('surfaces a persistent YouTube 403 after one same-URL retry and one Android extraction', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     dependencyMocks.ffmpeg.mockImplementation(() => makeFfmpegCommand({
       startupError: new Error('Server returned 403 Forbidden (access denied)'),
@@ -1022,12 +1022,13 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
       name: 'FfmpegStartupError',
       forbidden: true,
     });
-    expect(dependencyMocks.sleep.mock.calls).toEqual([[5_000], [10_000]]);
+    expect(dependencyMocks.sleep.mock.calls).toEqual([[5_000]]);
     expect(dependencyMocks.ffmpeg).toHaveBeenCalledTimes(3);
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
   });
 
   describe('delayed media startup cancellation', () => {
-    const makeStartupPlayer = () => {
+    const makeStartupPlayer = (source = MediaSource.Youtube) => {
       // These cases seek VOD; the shared fixture response reports a live broadcast.
       dependencyMocks.execa.mockResolvedValue({stdout: JSON.stringify({...JSON.parse(VALID_MEDIA_RESPONSE), is_live: false})});
       vi.useFakeTimers({toFake: ['Date', 'setInterval', 'clearInterval']});
@@ -1042,7 +1043,9 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
       }));
       const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
       const {connection} = makeVoiceConnection();
-      const song = makeUncachedYouTubeSong('Delayed startup');
+      const song = source === MediaSource.Youtube
+        ? makeUncachedYouTubeSong('Delayed startup')
+        : {...makeUncachedYouTubeSong('Delayed startup'), url: 'https://soundcloud.com/artist/track', source};
       player.voiceConnection = connection as never;
       player.add(song);
       return {player, connection, song};
@@ -1156,8 +1159,9 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
       expect(dependencyMocks.sleep.mock.calls).toEqual([[5_000]]);
     });
 
+    // SoundCloud keeps both same-URL backoffs; YouTube switches to Android after the first.
     it('does not run the final 403 retry after newer playback takes ownership', async () => {
-      const {player, connection, song} = makeStartupPlayer();
+      const {player, connection, song} = makeStartupPlayer(MediaSource.SoundCloud);
       rejectNextMedia();
       rejectNextMedia();
       const wait = holdMediaSleep(10_000);
@@ -1184,7 +1188,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
     });
 
     it('still starts playback when both bounded 403 backoffs complete with ownership intact', async () => {
-      const {player, connection, song} = makeStartupPlayer();
+      const {player, connection, song} = makeStartupPlayer(MediaSource.SoundCloud);
       rejectNextMedia();
       rejectNextMedia();
       const wait = holdMediaSleep(10_000);
@@ -2332,10 +2336,11 @@ describe('live ranges, cache isolation and extraction ownership', () => {
   it('destroys the just-created stream if ownership expires during FFmpeg startup', async () => {
     const startup = makeDeferred<Readable>();
     const player = makePlayingPlayer();
-    Object.assign(player, {createReadStream: vi.fn(async () => startup.promise)});
+    const createReadStream = vi.fn(async () => startup.promise);
+    Object.assign(player, {createReadStream});
     player.add(makeSong());
     const pending = player.play();
-    await flushAsyncWork();
+    await vi.waitFor(() => expect(createReadStream).toHaveBeenCalled());
     player.disconnect();
     const stream = new PassThrough();
     startup.resolve(stream);
@@ -2355,5 +2360,118 @@ describe('live ranges, cache isolation and extraction ownership', () => {
     expect(live.isLive).toBe(true);
     expect(dependencyMocks.execa).toHaveBeenCalledOnce();
     player.disconnect();
+  });
+});
+
+describe('YouTube FFmpeg startup HTTP 403 fallback', () => {
+  const song = (source = MediaSource.Youtube): QueuedSong => ({title: 'Startup media', artist: 'Artist', url: source === MediaSource.Youtube ? 'abcdefghijk' : 'https://soundcloud.com/artist/track', length: 3600, offset: 0, playlist: null, isLive: false, thumbnailUrl: null, source, addedInChannelId: 'text', requestedBy: 'user'});
+  const forbidden = () => makeFfmpegCommand({startupError: new Error('Server returned 403 Forbidden')});
+  const vod = (url: string, extra: object = {}) => ({stdout: JSON.stringify({url, is_live: false, ...extra})});
+  const getStream = async (player: Player, input: QueuedSong, options: {seek?: number; to?: number} = {}) => (player as unknown as {
+    getStream(input: QueuedSong, options: {seek?: number; to?: number}): Promise<Readable>;
+  }).getStream(input, options);
+  const makePlayingPlayer = () => {
+    dependencyMocks.createAudioPlayer.mockImplementation(() => ({
+      state: {status: 'playing'}, listeners: vi.fn(() => []), on: vi.fn(), play: vi.fn(), pause: vi.fn(), stop: vi.fn(),
+    }));
+    dependencyMocks.createAudioResource.mockImplementation((sourceStream: Readable) => ({sourceStream, volume: {setVolume: vi.fn()}}));
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    player.voiceConnection = makeVoiceConnection().connection as never;
+    return player;
+  };
+
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(console, 'info').mockImplementation(() => undefined);
+  });
+
+  it('retries the same URL once, then starts the fresh Android source once', async () => {
+    dependencyMocks.execa.mockResolvedValueOnce(vod('https://media.example/first.webm')).mockResolvedValueOnce(vod('https://media.example/android.webm'));
+    dependencyMocks.ffmpeg.mockImplementationOnce(forbidden).mockImplementationOnce(forbidden).mockImplementationOnce(makeFfmpegCommand);
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    const stream = await getStream(player, song());
+    expect(dependencyMocks.sleep.mock.calls).toEqual([[5_000]]);
+    expect(dependencyMocks.ffmpeg.mock.calls.map(call => call[0])).toEqual([
+      'https://media.example/first.webm', 'https://media.example/first.webm', 'https://media.example/android.webm',
+    ]);
+    expect(dependencyMocks.execa.mock.calls[1][1]).toContain('youtube:player_client=android');
+    stream.destroy();
+  });
+
+  it('propagates the Android failure without a fourth FFmpeg startup', async () => {
+    const log = vi.mocked(console.info);
+    dependencyMocks.ffmpeg.mockImplementation(forbidden);
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    await expect(getStream(player, song())).rejects.toBeInstanceOf(FfmpegStartupError);
+    expect(dependencyMocks.ffmpeg).toHaveBeenCalledTimes(3);
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledWith('Playback diagnostic', expect.objectContaining({reason: 'http-403-android-fallback', event: 'ffmpeg-error'}));
+  });
+
+  it('waits for the Android source availability and applies its live metadata', async () => {
+    vi.useFakeTimers({toFake: ['Date']});
+    vi.setSystemTime(new Date('2026-11-01T00:00:00Z'));
+    const current = song();
+    dependencyMocks.execa
+      .mockResolvedValueOnce(vod('https://media.example/first.webm'))
+      .mockResolvedValueOnce(vod('https://media.example/android.m3u8', {is_live: true, available_at: (Date.now() / 1000) + 9}));
+    dependencyMocks.ffmpeg.mockImplementationOnce(forbidden).mockImplementationOnce(forbidden).mockImplementationOnce(makeFfmpegCommand);
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    const stream = await getStream(player, current, {seek: 30, to: 3600});
+    expect(dependencyMocks.sleep.mock.calls).toEqual([[5_000], [10_000]]);
+    expect(current.isLive).toBe(true);
+    const lastCommand = dependencyMocks.ffmpeg.mock.results[2].value as ReturnType<typeof makeFfmpegCommand>;
+    expect(lastCommand.inputOptions.mock.calls[0][0]).not.toContain('-ss');
+    expect(lastCommand.inputOptions.mock.calls[0][0]).not.toContain('-to');
+    stream.destroy();
+  });
+
+  it.each([
+    [MediaSource.SoundCloud, 'Server returned 403 Forbidden', 3],
+    [MediaSource.Youtube, 'Server returned 404 Not Found', 1],
+    [MediaSource.Youtube, 'spawn ffmpeg ENOENT', 1],
+  ] as const)('does not re-extract for other providers or failures (%s, %s)', async (source, message, launches) => {
+    dependencyMocks.ffmpeg.mockImplementation(() => makeFfmpegCommand({startupError: new Error(message)}));
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    await expect(getStream(player, song(source))).rejects.toThrow();
+    expect(dependencyMocks.ffmpeg).toHaveBeenCalledTimes(launches);
+    expect(dependencyMocks.execa).toHaveBeenCalledOnce();
+  });
+
+  it('does not use network fallback for cached-input 403 or after a playable packet', async () => {
+    dependencyMocks.ffmpeg.mockImplementationOnce(forbidden);
+    const player = new Player({getEntryFor: vi.fn().mockResolvedValue({path: '/cache/vod.webm', generation: 'cache'})} as never, GUILD_ID);
+    await expect(getStream(player, song())).rejects.toBeInstanceOf(FfmpegStartupError);
+    expect(dependencyMocks.execa).not.toHaveBeenCalled();
+    dependencyMocks.ffmpeg.mockReset().mockImplementation(() => makeFfmpegCommand({deferProcessResult: true}));
+    const fresh = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
+    const stream = await getStream(fresh, song());
+    (dependencyMocks.ffmpeg.mock.results[0].value as ReturnType<typeof makeFfmpegCommand>).triggerError(new Error('Server returned 403 Forbidden'));
+    await flushAsyncWork();
+    expect(dependencyMocks.ffmpeg).toHaveBeenCalledOnce();
+    expect(dependencyMocks.execa).toHaveBeenCalledOnce();
+    stream.destroy();
+  });
+
+  it.each(['disconnect', 'next'])('does not start FFmpeg or update metadata if %s occurs during Android extraction', async action => {
+    const extraction = makeDeferred<{stdout: string}>();
+    dependencyMocks.execa.mockResolvedValueOnce(vod('https://media.example/first.webm')).mockImplementationOnce(async () => extraction.promise);
+    dependencyMocks.ffmpeg.mockImplementationOnce(forbidden).mockImplementationOnce(forbidden);
+    const player = makePlayingPlayer();
+    const current = song();
+    player.add(current);
+    const pending = player.play();
+    await vi.waitFor(() => expect(dependencyMocks.execa).toHaveBeenCalledTimes(2));
+    if (action === 'disconnect') {
+      player.disconnect();
+    } else {
+      player.add({...song(), url: 'lmnopqrstuv'});
+      player.manualForward(1);
+    }
+
+    extraction.resolve({stdout: VALID_MEDIA_RESPONSE});
+    await expect(pending).resolves.toBeUndefined();
+    expect(dependencyMocks.ffmpeg).toHaveBeenCalledTimes(2);
+    expect(current.isLive).toBe(false);
   });
 });

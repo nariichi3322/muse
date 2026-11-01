@@ -49,6 +49,7 @@ const FFMPEG_STARTUP_TIMEOUT_MS = 20_000;
 const MAX_MEDIA_AVAILABILITY_WAIT_MS = 60_000;
 // Fresh YouTube URLs can return 403 for several seconds before the same URL starts working.
 const MEDIA_FORBIDDEN_RETRY_DELAYS_MS = [5_000, 10_000];
+const YOUTUBE_FORBIDDEN_RETRY_DELAYS_MS = [5_000];
 const PREFETCH_LEAD_SECONDS = 60;
 const PREFETCH_MAX_AGE_MS = 10 * 60 * 1000;
 const VOICE_CONNECTION_ATTEMPTS = 3;
@@ -1201,10 +1202,6 @@ export default class {
     playback?: PlayerPlaybackAttemptContext,
   ): Promise<Readable | null> {
     const isCurrent = () => !playback || this.playbackAttempts.owns(playback);
-    let ffmpegInput: string | null;
-    const ffmpegInputOptions: string[] = [];
-    let shouldCacheVideo = false;
-
     const cacheKey = this.getAudioCacheKey(song, options.to);
     const cacheHash = this.getHashForCache(cacheKey);
     // Live media is never cached, so an old entry for the same URL must not be replayed.
@@ -1213,78 +1210,107 @@ export default class {
       return null;
     }
 
-    ffmpegInput = cachedEntry?.path ?? null;
+    if (cachedEntry) {
+      try {
+        return await this.createReadStream({
+          url: cachedEntry.path,
+          cacheKey,
+          ffmpegInputOptions: this.getRangeInputOptions(song, options),
+          cache: false,
+          diagnostics: this.getPlaybackDiagnostics(song),
+        });
+      } catch (error: unknown) {
+        if (!isCurrent()) {
+          return null;
+        }
 
-    if (!ffmpegInput) {
-      let mediaSource = await this.takePrefetchedMediaSource(song);
+        if (error instanceof FfmpegMediaUnavailableError && error.reason === 'invalid-output') {
+          await this.fileCache.invalidate(cacheHash, cachedEntry.generation);
+          return this.getStream(song, options, playback);
+        }
+
+        throw error;
+      }
+    }
+
+    let mediaSource = await this.takePrefetchedMediaSource(song);
+    if (!isCurrent()) {
+      return null;
+    }
+
+    mediaSource ??= await this.fetchMediaSource(song);
+    if (!isCurrent()) {
+      return null;
+    }
+
+    const readStreamOptions = await this.getRemoteReadStreamOptions(song, mediaSource, options, cacheKey);
+    if (!isCurrent()) {
+      return null;
+    }
+
+    const isYouTube = song.source === MediaSource.Youtube;
+    try {
+      // YouTube gets one same-URL retry, then a fresh Android extraction below.
+      return await this.createRemoteReadStream(readStreamOptions, isCurrent, isYouTube ? YOUTUBE_FORBIDDEN_RETRY_DELAYS_MS : MEDIA_FORBIDDEN_RETRY_DELAYS_MS);
+    } catch (error: unknown) {
       if (!isCurrent()) {
         return null;
       }
 
-      mediaSource ??= await this.fetchMediaSource(song);
-      if (!isCurrent()) {
-        return null;
+      if (!isYouTube || !(error instanceof FfmpegStartupError && error.forbidden)) {
+        throw error;
       }
+    }
 
-      ffmpegInput = mediaSource.url;
-      if (mediaSource.isLive) {
-        // Search and playlist metadata can miss a live broadcast; later checks rely on this.
-        song.isLive = true;
-      }
+    console.warn(`Media URL still returned 403 Forbidden for guild ${this.guildId}, re-extracting with the Android client.`);
+    const fallback = await getYouTubeMediaSource(song.url, {playerClient: 'android'});
+    if (!isCurrent()) {
+      return null;
+    }
 
-      // Don't cache livestreams or long videos
-      const MAX_CACHE_LENGTH_SECONDS = 30 * 60; // 30 minutes
-      shouldCacheVideo = !song.isLive && song.length < MAX_CACHE_LENGTH_SECONDS && !options.seek;
+    const fallbackOptions = await this.getRemoteReadStreamOptions(song, fallback, options, cacheKey);
+    if (!isCurrent()) {
+      return null;
+    }
 
-      debug(shouldCacheVideo ? 'Caching video' : 'Not caching video');
+    // A failure of this launch is final; there is no further retry.
+    return this.createReadStream({...fallbackOptions, diagnostics: {...fallbackOptions.diagnostics, reason: 'http-403-android-fallback'}});
+  }
 
-      ffmpegInputOptions.push(...[
+  /** Builds FFmpeg input for a resolved remote source, after the site's availability wait. */
+  private async getRemoteReadStreamOptions(
+    song: QueuedSong,
+    mediaSource: YtDlpMediaSource,
+    options: {seek?: number; to?: number},
+    cacheKey: string,
+  ): Promise<PlaybackReadStreamOptions> {
+    if (mediaSource.isLive) {
+      // Search and playlist metadata can miss a live broadcast; later checks rely on this.
+      song.isLive = true;
+    }
+
+    // Don't cache livestreams or long videos
+    const MAX_CACHE_LENGTH_SECONDS = 30 * 60; // 30 minutes
+    const cache = !song.isLive && song.length < MAX_CACHE_LENGTH_SECONDS && !options.seek;
+    debug(cache ? 'Caching video' : 'Not caching video');
+
+    await this.waitForMediaAvailability(mediaSource.availableAt);
+    return {
+      url: mediaSource.url,
+      cacheKey,
+      ffmpegInputOptions: [
         '-reconnect',
         '1',
         '-reconnect_streamed',
         '1',
         '-reconnect_delay_max',
         '5',
-      ]);
-
-      const headerOptions = this.buildFfmpegHeaderOptions(mediaSource.headers);
-      ffmpegInputOptions.push(...headerOptions);
-
-      await this.waitForMediaAvailability(mediaSource.availableAt);
-    }
-
-    if (!isCurrent()) {
-      return null;
-    }
-
-    ffmpegInputOptions.push(...this.getRangeInputOptions(song, options));
-
-    const readStreamOptions = {
-      url: ffmpegInput,
-      cacheKey,
-      ffmpegInputOptions,
-      cache: shouldCacheVideo,
+        ...this.buildFfmpegHeaderOptions(mediaSource.headers),
+        ...this.getRangeInputOptions(song, options),
+      ],
+      cache,
       diagnostics: this.getPlaybackDiagnostics(song),
     };
-
-    try {
-      return await (cachedEntry
-        ? this.createReadStream(readStreamOptions)
-        : this.createRemoteReadStream(readStreamOptions, isCurrent));
-    } catch (error: unknown) {
-      if (!isCurrent()) {
-        return null;
-      }
-
-      if (cachedEntry
-        && error instanceof FfmpegMediaUnavailableError
-        && error.reason === 'invalid-output') {
-        await this.fileCache.invalidate(cacheHash, cachedEntry.generation);
-        return this.getStream(song, options, playback);
-      }
-
-      throw error;
-    }
   }
 
   private startTrackingPosition(initalPosition?: number): void {
@@ -1689,8 +1715,9 @@ export default class {
   private async createRemoteReadStream(
     options: PlaybackReadStreamOptions,
     isCurrent: () => boolean,
+    retryDelaysMs: number[],
   ): Promise<Readable | null> {
-    for (const delayMs of MEDIA_FORBIDDEN_RETRY_DELAYS_MS) {
+    for (const delayMs of retryDelaysMs) {
       // Stop, seek, or a newer play request can retire this attempt during a wait.
       if (!isCurrent()) {
         return null;
