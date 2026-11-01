@@ -6,6 +6,7 @@ import {
 } from 'discord.js';
 import container from '../inversify.config.js';
 import PlayerManager from '../managers/player.js';
+import type Player from '../services/player.js';
 import {STATUS} from '../services/player.js';
 import {TYPES} from '../types.js';
 import canUsePlaybackCommand from '../utils/can-use-playback-command.js';
@@ -13,7 +14,7 @@ import {MUSIC_CONTROLS, MUSIC_CONTROL_SEEK_SECONDS} from '../utils/constants.js'
 
 type MusicControl = keyof typeof MUSIC_CONTROLS;
 
-const commandForControl = (control: MusicControl, status: STATUS): string => {
+const commandForControl = (control: MusicControl, player: Player): string => {
   const commands = {
     'previous-track': 'unskip',
     'next-track': 'next',
@@ -21,7 +22,8 @@ const commandForControl = (control: MusicControl, status: STATUS): string => {
     'fast-forward': 'fseek',
     stop: 'stop',
     shuffle: 'shuffle',
-    'pause-resume': status === STATUS.PAUSED ? 'resume' : 'pause',
+    // Playback that is still starting is paused by this control, not resumed.
+    'pause-resume': player.status === STATUS.PAUSED && !player.isPlaybackStarting() ? 'resume' : 'pause',
   };
   return commands[control];
 };
@@ -96,14 +98,14 @@ export default async (
       return false;
     }
 
-    const command = commandForControl(control, player.status);
+    const command = commandForControl(control, player);
     if (!await canUsePlaybackCommand(message, user.id, command)) {
       return false;
     }
 
     // Permission requests yield to other events and slash commands. Do not
     // apply a stale action or turn an authorized pause into an unchecked resume.
-    return canControlPlayback() && command === commandForControl(control, player.status);
+    return canControlPlayback() && command === commandForControl(control, player);
   };
 
   await enqueueGuildAction(guild.id, async () => {
@@ -147,7 +149,7 @@ export default async (
     }
 
     if (control === 'pause-resume') {
-      if (player.status === STATUS.PLAYING) {
+      if (player.status === STATUS.PLAYING || player.isPlaybackStarting()) {
         player.pause();
       } else if (player.status === STATUS.PAUSED && player.getCurrent()) {
         await player.play();

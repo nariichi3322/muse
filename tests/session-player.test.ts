@@ -53,6 +53,7 @@ const fixture = () => {
     queueSize: vi.fn(() => 1),
     getVolume: () => 100, canGoBack: () => false, canGoForward: () => true, isQueueEmpty: () => false,
     back: vi.fn(), forward: vi.fn(), pause: vi.fn(), play: vi.fn(), stop: vi.fn(), shuffle: vi.fn(), seek: vi.fn(),
+    isPlaybackStarting: vi.fn(() => false),
     refreshPlayingMessage: vi.fn(),
     setPlayingMessageUpdater: vi.fn((updater: () => Promise<void>) => { state.updater = updater; }),
   };
@@ -688,6 +689,25 @@ describe('session buttons and durable history', () => {
     expect(interaction.deleteReply).toHaveBeenCalledOnce();
     expect(interaction.editReply).not.toHaveBeenCalled();
     expect(f.player.refreshPlayingMessage).toHaveBeenCalledOnce();
+  });
+
+  it('pauses playback that is still starting instead of ignoring the button', async () => {
+    const f = fixture();
+    Object.assign(f.state.record, {channelId: 'channel', messageId: 'message'});
+    f.player.status = STATUS.PAUSED;
+    f.player.isPlaybackStarting.mockReturnValue(true);
+    await f.service.handleButton(f.interaction('pause') as never);
+    expect(f.player.pause).toHaveBeenCalledOnce();
+    expect(f.player.play).not.toHaveBeenCalled();
+  });
+
+  it('ignores a stale Resume button while playback is starting', async () => {
+    const f = fixture();
+    Object.assign(f.state.record, {channelId: 'channel', messageId: 'message'});
+    f.player.status = STATUS.PAUSED;
+    f.player.isPlaybackStarting.mockReturnValue(true);
+    await f.service.handleButton(f.interaction('resume') as never);
+    expect(f.player.play).not.toHaveBeenCalled();
   });
 
   it('leaves the private acknowledgement available for the error handler when an action fails', async () => {

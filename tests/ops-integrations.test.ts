@@ -21,7 +21,7 @@ const dependencyMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@discordjs/voice', () => ({
-  AudioPlayerStatus: {Idle: 'idle'},
+  AudioPlayerStatus: {Idle: 'idle', Playing: 'playing'},
   VoiceConnectionDisconnectReason: {WebSocketClose: 'websocket-close'},
   VoiceConnectionStatus: {
     Connecting: 'connecting',
@@ -1033,7 +1033,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
       vi.spyOn(console, 'log').mockImplementation(() => undefined);
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       dependencyMocks.createAudioPlayer.mockImplementation(() => ({
-        listeners: vi.fn(() => []), on: vi.fn(), play: vi.fn(), pause: vi.fn(), stop: vi.fn(),
+        state: {status: 'playing'}, listeners: vi.fn(() => []), on: vi.fn(), play: vi.fn(), pause: vi.fn(), stop: vi.fn(),
       }));
       dependencyMocks.createAudioResource.mockImplementation((sourceStream: Readable) => ({
         sourceStream, volume: {setVolume: vi.fn()},

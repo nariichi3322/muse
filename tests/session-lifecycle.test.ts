@@ -7,6 +7,39 @@ const dependencies = vi.hoisted(() => ({
   createAudioPlayer: vi.fn(),
   createAudioResource: vi.fn(),
   getGuildSettings: vi.fn(),
+  // Like the voice library: settle on the target state, reject on error or abort.
+  entersState: vi.fn(async (target: any, status: string, signal?: AbortSignal) => {
+    if (target.state?.status === status || typeof target.on !== 'function') {
+      return target;
+    }
+
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        target.off(status, onState);
+        target.off('error', onError);
+        signal?.removeEventListener('abort', onAbort);
+      };
+
+      const onState = () => {
+        cleanup();
+        resolve(target);
+      };
+
+      const onError = (error: unknown) => {
+        cleanup();
+        reject(error);
+      };
+
+      const onAbort = () => {
+        cleanup();
+        reject(Object.assign(new Error('The operation was aborted'), {name: 'AbortError'}));
+      };
+
+      target.on(status, onState);
+      target.on('error', onError);
+      signal?.addEventListener('abort', onAbort);
+    });
+  }),
 }));
 
 vi.mock('@discordjs/voice', () => ({
@@ -16,7 +49,7 @@ vi.mock('@discordjs/voice', () => ({
   StreamType: {WebmOpus: 'webm-opus'},
   createAudioPlayer: dependencies.createAudioPlayer,
   createAudioResource: dependencies.createAudioResource,
-  entersState: vi.fn().mockResolvedValue(undefined),
+  entersState: dependencies.entersState,
   joinVoiceChannel: vi.fn(),
 }));
 vi.mock('../src/services/file-cache.js', () => ({default: class {}}));
@@ -47,6 +80,13 @@ const makeConnection = () => ({
   destroy: vi.fn(),
   subscribe: vi.fn(),
 });
+
+const flushBuffering = async () => {
+  for (let i = 0; i < 40; i++) {
+    // eslint-disable-next-line no-await-in-loop
+    await Promise.resolve();
+  }
+};
 
 const makeHarness = (...songs: QueuedSong[]) => {
   const saved = new Map<string, ListeningSessionRecord>();
@@ -299,12 +339,17 @@ describe('listening history through real Player transitions', () => {
   it('publishes a session while buffering but records a track only on Playing', async () => {
     dependencies.autoStart = false;
     const {player, session} = makeHarness(makeSong('Buffered'));
-    await player.play();
+    const playing = player.play();
+    await flushBuffering();
     expect(session.snapshot()?.entries).toEqual([]);
     await session.setMessage('text-channel', 'shared-card');
     const id = session.snapshot()!.id;
     const audio = dependencies.createAudioPlayer.mock.results.at(-1)!.value;
-    audio.emit('playing', audio.state, {...audio.state, status: 'playing'});
+    const buffered = audio.state;
+    audio.state = {...buffered, status: 'playing'};
+    audio.emit('playing', buffered, audio.state);
+    await playing;
+    expect(player.status).toBe(STATUS.PLAYING);
     expect(session.snapshot()).toMatchObject({id, messageId: 'shared-card'});
     expect(session.snapshot()?.entries.map(entry => entry.title)).toEqual(['Buffered']);
   });
@@ -312,24 +357,32 @@ describe('listening history through real Player transitions', () => {
   it.each(['stop', 'disconnect'] as const)('omits audio that is %s while buffering and ignores its late Playing event', async action => {
     dependencies.autoStart = false;
     const {player, session} = makeHarness(makeSong('Never played'));
-    await player.play();
+    const playing = player.play();
+    await flushBuffering();
     const audio = dependencies.createAudioPlayer.mock.results.at(-1)!.value;
     const buffered = {...audio.state};
     player[action]();
+    await playing;
     audio.emit('playing', buffered, {...buffered, status: 'playing'});
     await session.flush();
     expect(session.snapshot()?.entries).toEqual([]);
     expect(session.snapshot()?.endedAt).toBeInstanceOf(Date);
   });
 
-  it('omits audio that closes during buffering and records the next track when it plays', async () => {
+  it('omits audio that fails during buffering and records the next track when it plays', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     dependencies.autoStart = false;
-    const {player, session, finishTrack} = makeHarness(makeSong('Decode failure'), makeSong('Playable'));
-    await player.play();
+    const {player, session} = makeHarness(makeSong('Decode failure'), makeSong('Playable'));
+    const playing = player.play();
+    await flushBuffering();
     const oldAudio = dependencies.createAudioPlayer.mock.results.at(-1)!.value;
     const buffered = {...oldAudio.state};
     dependencies.autoStart = true;
-    await finishTrack();
+    // The voice library reports the failed resource, then moves it to Idle.
+    oldAudio.state = {...buffered, status: 'idle'};
+    oldAudio.emit('error', new Error('decode failure'));
+    await playing;
     oldAudio.emit('playing', buffered, {...buffered, status: 'playing'});
     expect(session.snapshot()?.entries.map(entry => entry.title)).toEqual(['Playable']);
   });

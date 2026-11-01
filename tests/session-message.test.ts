@@ -50,6 +50,7 @@ const makePlayer = (tracks: QueuedSong[], overrides: object = {}) => ({
   canGoBack: () => false,
   canGoForward: () => true,
   status: STATUS.PLAYING,
+  isPlaybackStarting: () => false,
   loopCurrentSong: false,
   loopCurrentQueue: false,
   ...overrides,
@@ -185,6 +186,12 @@ describe('classic live player', () => {
     expect(buildSessionMessage(session, player).embeds[0].toJSON()).toEqual(expected);
     expect(expected.description).toContain('Track 10');
     expect(expected.description).not.toContain('Track 11');
+  });
+
+  it('offers Pause while playback is still starting', () => {
+    const tracks = [makeTrack('abcdefghijk')];
+    const messages = buildSessionMessages(makeSession(tracks), makePlayer(tracks, {status: STATUS.PAUSED, isPlaybackStarting: () => true}));
+    expect(messages[0].components[0].components.map(button => button.label)).toContain('Pause');
   });
 
   it.each([false, true])('keeps seek and shuffle on the card and disables unavailable actions for live streams: %s', isLive => {

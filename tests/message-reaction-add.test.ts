@@ -27,6 +27,7 @@ const makePlayer = (overrides: Record<string, unknown> = {}) => ({
   getPosition: vi.fn(() => 30),
   isQueueEmpty: vi.fn(() => false),
   isPlayingMessage: vi.fn(() => true),
+  isPlaybackStarting: vi.fn(() => false),
   pause: vi.fn(),
   play: vi.fn().mockResolvedValue(undefined),
   refreshPlayingMessage: vi.fn(),
@@ -234,6 +235,16 @@ describe('playback-message reaction controls', () => {
     await handleMessageReactionAdd(makeReaction('⏩', player).reaction as never, user as never);
 
     expect(player.pause).not.toHaveBeenCalled();
+  });
+
+  it('pauses playback that is still starting instead of restarting it', async () => {
+    const player = makePlayer({status: STATUS.PAUSED, isPlaybackStarting: vi.fn(() => true)});
+
+    await handleMessageReactionAdd(makeReaction('⏯️', player).reaction as never, user as never);
+    expect(player.pause).toHaveBeenCalledOnce();
+    expect(player.play).not.toHaveBeenCalled();
+    expect(mocks.canUsePlaybackCommand).toHaveBeenCalledWith(expect.anything(), user.id, 'pause');
+    expect(mocks.canUsePlaybackCommand).not.toHaveBeenCalledWith(expect.anything(), user.id, 'resume');
   });
 
   it('toggles pause/resume and stops playback', async () => {

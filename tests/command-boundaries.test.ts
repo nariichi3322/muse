@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
-import {PermissionFlagsBits} from 'discord.js';
+import {ChannelType, PermissionFlagsBits} from 'discord.js';
 import type {ChatInputCommandInteraction} from 'discord.js';
 
 const mocks = vi.hoisted(() => ({
@@ -674,5 +674,19 @@ describe('/config get', () => {
     const subcommands = new Config().slashCommand.toJSON().options!.map(option => option.name);
     expect(subcommands).not.toContain('set-queue-add-response-hidden');
     expect(description).toContain('**Reduce volume when people speak target**: 23');
+  });
+});
+
+describe('/resume', () => {
+  it('does not restart playback that is still starting', async () => {
+    const player = {status: STATUS.PAUSED, isPlaybackStarting: () => true, getCurrent: () => makeSong(1), play: vi.fn(), connect: vi.fn()};
+    const interaction = {
+      guild: {id: 'guild-id'},
+      member: {voice: {channel: {type: ChannelType.GuildVoice, members: {reduce: () => 1}}}},
+      deferReply: vi.fn(),
+    };
+
+    await expect(new Resume(managerFor(player) as never, {} as never).execute(interaction as never)).rejects.toThrow('already playing');
+    expect(player.play).not.toHaveBeenCalled();
   });
 });

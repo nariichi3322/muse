@@ -26,7 +26,7 @@ export default class implements Command {
   public async execute(interaction: ChatInputCommandInteraction): Promise<void> {
     const player = this.playerManager.get(interaction.guild!.id);
     const [targetVoiceChannel] = getMemberVoiceChannel(interaction.member as GuildMember) ?? getMostPopularVoiceChannel(interaction.guild!);
-    if (player.status === STATUS.PLAYING) {
+    if (player.status === STATUS.PLAYING || player.isPlaybackStarting()) {
       throw new Error('already playing, give me a song name');
     }
 

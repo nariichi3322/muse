@@ -15,7 +15,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@discordjs/voice', () => ({
-  AudioPlayerStatus: {Idle: 'idle'},
+  AudioPlayerStatus: {Idle: 'idle', Playing: 'playing'},
   VoiceConnectionDisconnectReason: {WebSocketClose: 'websocket-close'},
   VoiceConnectionStatus: {
     Connecting: 'connecting',
@@ -58,6 +58,7 @@ const GUILD_ID = 'guild-id';
 const VOICE_CHANNEL_ID = 'voice-channel-id';
 
 const makeAudioPlayer = () => ({
+  state: {status: 'playing'},
   listeners: vi.fn(() => []),
   on: vi.fn(),
   pause: vi.fn(),

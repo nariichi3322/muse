@@ -123,10 +123,11 @@ export const buildSessionMessages = (session: ListeningSessionRecord, player?: P
   const components: SessionRow[] = [];
 
   if (current && player) {
+    const paused = player.status === STATUS.PAUSED && !player.isPlaybackStarting();
     components.push(row(
       button(session, 'previous', 'Previous', {disabled: !player.canGoBack()}),
       button(session, 'backward', '−10s', {disabled: current.isLive}),
-      button(session, player.status === STATUS.PAUSED ? 'resume' : 'pause', player.status === STATUS.PAUSED ? 'Resume' : 'Pause', {style: ButtonStyle.Primary}),
+      paused ? button(session, 'resume', 'Resume', {style: ButtonStyle.Primary}) : button(session, 'pause', 'Pause', {style: ButtonStyle.Primary}),
       button(session, 'forward', '+10s', {disabled: current.isLive}),
       button(session, 'next', 'Next', {disabled: !player.canGoForward(1)}),
     ));

@@ -547,9 +547,9 @@ export default class SessionPlayer {
       await player.back();
     } else if (action === 'next' && player.canGoForward(1)) {
       await player.forward(1);
-    } else if (action === 'pause' && player.status === STATUS.PLAYING) {
+    } else if (action === 'pause' && (player.status === STATUS.PLAYING || player.isPlaybackStarting())) {
       player.pause();
-    } else if (action === 'resume' && player.status === STATUS.PAUSED && player.getCurrent()) {
+    } else if (action === 'resume' && player.status === STATUS.PAUSED && !player.isPlaybackStarting() && player.getCurrent()) {
       await player.play();
     } else if (action === 'stop') {
       player.stop();

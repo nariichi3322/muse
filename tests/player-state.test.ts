@@ -13,7 +13,7 @@ const dependencyMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@discordjs/voice', () => ({
-  AudioPlayerStatus: {Idle: 'idle'},
+  AudioPlayerStatus: {Idle: 'idle', Playing: 'playing'},
   VoiceConnectionDisconnectReason: {WebSocketClose: 'websocket-close'},
   VoiceConnectionStatus: {
     Connecting: 'connecting',
@@ -80,6 +80,7 @@ const makeSong = (title: string, overrides: Partial<QueuedSong> = {}): QueuedSon
 });
 
 const makeAudioPlayer = () => ({
+  state: {status: 'playing'},
   listeners: vi.fn(() => []),
   on: vi.fn(),
   pause: vi.fn(),
@@ -445,7 +446,8 @@ describe('Player forward state transitions', () => {
     const newerAudioPlayer = getPrivateState(player).audioPlayer;
 
     slowStreamResult.reject(new Error('stale B extraction failed'));
-    await expect(olderForward).rejects.toThrow('stale B extraction failed');
+    // A replaced attempt does not report its failure to the command that started it.
+    await expect(olderForward).resolves.toBeUndefined();
 
     const state = getPrivateState(player);
     expect(player.getCurrent()).toBe(newerDestination);
@@ -488,7 +490,7 @@ describe('Player forward state transitions', () => {
     const newerEntryId = player.getCurrentQueueEntryId();
 
     slowStreamResult.reject(new YtDlpMediaUnavailableError('sign in to confirm your age', 'age-restricted'));
-    await expect(olderForward).rejects.toBeInstanceOf(YtDlpMediaUnavailableError);
+    await expect(olderForward).resolves.toBeUndefined();
 
     const state = getPrivateState(player);
     expect(player.getCurrent()).toBe(newerDestination);
@@ -1089,7 +1091,7 @@ describe('Player age-restricted fallback preservation', () => {
       new YtDlpMediaUnavailableError('sign in to confirm your age', 'age-restricted'),
     );
 
-    await expect(player.play()).rejects.toBeInstanceOf(YtDlpMediaUnavailableError);
+    await expect(player.play()).resolves.toBeUndefined();
     await newerForward;
 
     expect(player.getCurrent()).toBe(newerEntry);
@@ -1129,5 +1131,344 @@ describe('graphical progress bar', () => {
       expect(getProgressBar(91, (position + interval) / duration))
         .not.toBe(getProgressBar(91, position / duration));
     }
+  });
+});
+
+describe('confirmed Playing and wait ownership', () => {
+  const flush = async () => {
+    for (let i = 0; i < 40; i++) {
+      // eslint-disable-next-line no-await-in-loop
+      await Promise.resolve();
+    }
+  };
+
+  const holdPlaying = () => {
+    const gate = makeDeferred<void>();
+    void gate.promise.catch(() => undefined);
+    dependencyMocks.entersState.mockImplementation(async (_target: object, state: string) => state === 'playing' ? gate.promise : undefined);
+    return gate;
+  };
+
+  it.each(['initial', 'seek', 'resume'])('keeps %s pending and position frozen until Playing', async phase => {
+    const {player} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    if (phase !== 'initial') {
+      await player.play();
+      await vi.advanceTimersByTimeAsync(3_000);
+    }
+
+    if (phase === 'resume') {
+      player.pause();
+    }
+
+    const position = player.getPosition();
+    const gate = holdPlaying();
+    const pending = phase === 'seek' ? player.seek(12) : player.play();
+    await flush();
+    expect(dependencyMocks.entersState).toHaveBeenCalledWith(getPrivateState(player).audioPlayer, 'playing', expect.any(AbortSignal));
+    expect(player.status).toBe(STATUS.PAUSED);
+    expect(player.isPlaybackStarting()).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(player.getPosition()).toBe(position);
+    gate.resolve(undefined);
+    await pending;
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(player.isPlaybackStarting()).toBe(false);
+    expect(player.getPosition()).toBe(phase === 'seek' ? 12 : position);
+  });
+
+  it.each(['initial', 'seek', 'resume'])('reports an owned %s timeout, cleans up, and permits retry', async phase => {
+    const {player} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    if (phase !== 'initial') {
+      await player.play();
+      await vi.advanceTimersByTimeAsync(3_000);
+    }
+
+    if (phase === 'resume') {
+      player.pause();
+    }
+
+    const position = player.getPosition();
+    const gate = holdPlaying();
+    const pending = phase === 'seek' ? player.seek(12) : player.play();
+    const rejection = expect(pending).rejects.toMatchObject({name: 'AbortError'});
+    await flush();
+    await vi.advanceTimersByTimeAsync(15_000);
+    gate.reject(Object.assign(new Error('The operation was aborted'), {name: 'AbortError'}));
+    await rejection;
+    expect(player.status).toBe(STATUS.PAUSED);
+    expect(player.getPosition()).toBe(position);
+    expect(getPrivateState(player).audioPlayer).toBeNull();
+    expect(getPrivateState(player).audioResource).toBeNull();
+    dependencyMocks.entersState.mockResolvedValue(undefined);
+    await player.play();
+    expect(player.status).toBe(STATUS.PLAYING);
+  });
+
+  it.each([false, true])('does not mutate B or report an error when A wait settles (reject=%s)', async reject => {
+    const {player, getStream} = makeReadyPlayer();
+    const first = makeTrackedStream();
+    const second = makeTrackedStream();
+    getStream.mockResolvedValueOnce(first.stream).mockResolvedValueOnce(second.stream);
+    player.add(makeSong('A'));
+    player.add(makeSong('B'));
+    const gate = holdPlaying();
+    const old = player.play();
+    await flush();
+    const oldAudio = getPrivateState(player).audioPlayer;
+    player.manualForward(1);
+    dependencyMocks.entersState.mockResolvedValue(undefined);
+    await player.play();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const audio = getPrivateState(player).audioPlayer;
+    const resource = getPrivateState(player).audioResource;
+    const handleError = vi.spyOn(player as never, 'handlePlaybackError');
+    if (reject) {
+      gate.reject(new Error('stale wait failure'));
+    } else {
+      gate.resolve(undefined);
+    }
+
+    await expect(old).resolves.toBeUndefined();
+    expect(player.getCurrent()?.title).toBe('B');
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(player.getPosition()).toBe(1);
+    expect(getPrivateState(player).audioPlayer).toBe(audio);
+    expect(getPrivateState(player).audioResource).toBe(resource);
+    expect(second.stream.destroyed).toBe(false);
+    expect(first.stream.destroyed).toBe(true);
+    expect(oldAudio?.stop).toHaveBeenCalled();
+    expect(handleError).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('preserves a newer resume on the same audio player (reject=%s)', async reject => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    await player.play();
+    player.pause();
+    const audio = getPrivateState(player).audioPlayer;
+    const gate = holdPlaying();
+    const old = player.play();
+    await flush();
+    player.pause();
+    dependencyMocks.entersState.mockResolvedValue(undefined);
+    await player.play();
+    if (reject) {
+      gate.reject(new Error('old resume timeout'));
+    } else {
+      gate.resolve(undefined);
+    }
+
+    await expect(old).resolves.toBeUndefined();
+    expect(getPrivateState(player).audioPlayer).toBe(audio);
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(audio?.stop).not.toHaveBeenCalled();
+    expect(getStream).toHaveBeenCalledOnce();
+  });
+
+  it('allows pause to cancel initial extraction without starting an audio player', async () => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    const extraction = makeDeferred<Readable>();
+    getStream.mockReturnValueOnce(extraction.promise);
+    const pending = player.play();
+    await flush();
+    expect(() => {
+      player.pause();
+    }).not.toThrow();
+    const {stream} = makeTrackedStream();
+    extraction.resolve(stream);
+    await pending;
+    expect(stream.destroyed).toBe(true);
+    expect(dependencyMocks.createAudioPlayer).not.toHaveBeenCalled();
+    expect(player.status).toBe(STATUS.PAUSED);
+  });
+
+  it('keeps a pause during initial Playing wait paused after late success', async () => {
+    const {player} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    const gate = holdPlaying();
+    const pending = player.play();
+    await flush();
+    player.pause();
+    gate.resolve(undefined);
+    await pending;
+    expect(player.status).toBe(STATUS.PAUSED);
+    expect(player.getPosition()).toBe(0);
+  });
+
+  it.each([false, true])('keeps disconnect final after a pending wait without reporting it (reject=%s)', async reject => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    const {stream} = makeTrackedStream();
+    getStream.mockResolvedValueOnce(stream);
+    const gate = holdPlaying();
+    const old = player.play();
+    await flush();
+    player.disconnect();
+    if (reject) {
+      gate.reject(new Error('old disconnected wait'));
+    } else {
+      gate.resolve(undefined);
+    }
+
+    await expect(old).resolves.toBeUndefined();
+    expect(player.voiceConnection).toBeNull();
+    expect(getPrivateState(player).audioPlayer).toBeNull();
+    expect(stream.destroyed).toBe(true);
+    expect(player.status).toBe(STATUS.PAUSED);
+  });
+
+  it('does not report a stale extraction failure after pause', async () => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    const extraction = makeDeferred<Readable>();
+    getStream.mockReturnValueOnce(extraction.promise);
+    const pending = player.play();
+    await flush();
+    player.pause();
+    extraction.reject(new Error('late backend failure'));
+    await expect(pending).resolves.toBeUndefined();
+    expect(player.status).toBe(STATUS.PAUSED);
+  });
+
+  it('keeps a seek requested during startup playing instead of preserving the startup pause', async () => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    const gate = holdPlaying();
+    const starting = player.play();
+    await flush();
+    expect(player.status).toBe(STATUS.PAUSED);
+    dependencyMocks.entersState.mockResolvedValue(undefined);
+    await player.seek(10, {preservePausedState: true});
+    gate.resolve(undefined);
+    await starting;
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(player.getPosition()).toBe(10);
+    expect(getStream).toHaveBeenLastCalledWith(expect.objectContaining({title: 'A'}), {seek: 10, to: 100}, expect.anything());
+  });
+});
+
+describe('track changes while playback is starting', () => {
+  it('starts the newer back destination while an older stream is still pending', async () => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    player.add(makeSong('B'));
+    player.add(makeSong('C'));
+    player.manualForward(2);
+    await player.play();
+    const entered = makeDeferred<void>();
+    const slow = makeDeferred<Readable>();
+    getStream.mockImplementationOnce(async () => {
+      entered.resolve(undefined);
+      return slow.promise;
+    });
+    const old = player.back();
+    await entered.promise;
+    await player.back();
+    const stale = makeTrackedStream();
+    slow.resolve(stale.stream);
+    await old;
+    expect(player.getCurrent()?.title).toBe('A');
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(stale.stream.destroyed).toBe(true);
+  });
+
+  it('starts the newer forward destination while an older stream is still pending', async () => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    player.add(makeSong('B'));
+    player.add(makeSong('C'));
+    await player.play();
+    const entered = makeDeferred<void>();
+    const slow = makeDeferred<Readable>();
+    getStream.mockImplementationOnce(async () => {
+      entered.resolve(undefined);
+      return slow.promise;
+    });
+    const old = player.forward(1);
+    await entered.promise;
+    await player.forward(1);
+    const stale = makeTrackedStream();
+    slow.resolve(stale.stream);
+    await old;
+    expect(player.getCurrent()?.title).toBe('C');
+    expect(player.status).toBe(STATUS.PLAYING);
+    expect(stale.stream.destroyed).toBe(true);
+  });
+});
+
+describe('pause and voice readiness during startup', () => {
+  const flush = async () => {
+    for (let i = 0; i < 40; i++) {
+      // eslint-disable-next-line no-await-in-loop
+      await Promise.resolve();
+    }
+  };
+
+  const holdVoiceReady = () => {
+    const gate = makeDeferred<void>();
+    void gate.promise.catch(() => undefined);
+    dependencyMocks.entersState.mockImplementation(async (_target: object, state: string) => state === 'ready' ? gate.promise : undefined);
+    return gate;
+  };
+
+  it('discards an AutoPaused resource on pause so it cannot resume itself after a voice reconnect', async () => {
+    const {player} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    await player.play();
+    const audio = getPrivateState(player).audioPlayer!;
+    audio.state.status = 'autopaused';
+    player.pause();
+    expect(audio.pause).not.toHaveBeenCalled();
+    expect(audio.stop).toHaveBeenCalledWith(true);
+    expect(getPrivateState(player).audioPlayer).toBeNull();
+    expect(player.status).toBe(STATUS.PAUSED);
+  });
+
+  it('does not treat a paused seek waiting for voice as starting playback', async () => {
+    const {player, getStream} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    player.add(makeSong('B'));
+    await player.play();
+    player.pause();
+    const gate = holdVoiceReady();
+    const seeking = player.seek(20, {preservePausedState: true});
+    await flush();
+    expect(player.isPlaybackStarting()).toBe(false);
+    await player.forward(1);
+    gate.resolve(undefined);
+    await seeking;
+    expect(player.getCurrent()?.title).toBe('B');
+    expect(player.status).toBe(STATUS.PAUSED);
+    expect(getStream).toHaveBeenCalledOnce();
+  });
+
+  it.each(['play', 'seek'] as const)('does not report a voice readiness failure from a replaced %s', async action => {
+    const {player} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    if (action === 'seek') {
+      await player.play();
+    }
+
+    const gate = holdVoiceReady();
+    const pending = action === 'seek' ? player.seek(20) : player.play();
+    await flush();
+    player.pause();
+    gate.reject(new Error('voice readiness timed out'));
+    await expect(pending).resolves.toBeUndefined();
+    expect(player.status).toBe(STATUS.PAUSED);
+  });
+
+  it('still reports a voice readiness failure for the current attempt', async () => {
+    const {player} = makeReadyPlayer();
+    player.add(makeSong('A'));
+    const gate = holdVoiceReady();
+    const pending = player.play();
+    const rejection = expect(pending).rejects.toThrow('voice readiness timed out');
+    await flush();
+    gate.reject(new Error('voice readiness timed out'));
+    await rejection;
   });
 });

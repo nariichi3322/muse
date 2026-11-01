@@ -33,7 +33,7 @@ vi.mock('execa', () => ({
 }));
 
 vi.mock('@discordjs/voice', () => ({
-  AudioPlayerStatus: {Idle: 'idle'},
+  AudioPlayerStatus: {Idle: 'idle', Playing: 'playing'},
   VoiceConnectionDisconnectReason: {WebSocketClose: 'websocket-close'},
   VoiceConnectionStatus: {
     Connecting: 'connecting',
@@ -85,6 +85,7 @@ type FakeAudioPlayer = ReturnType<typeof makeAudioPlayer>;
 const makeAudioPlayer = () => {
   const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
   const audioPlayer = {
+    state: {status: 'playing'},
     emit: (event: string, ...args: unknown[]) => {
       for (const handler of handlers.get(event) ?? []) {
         handler(...args);

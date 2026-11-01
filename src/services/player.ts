@@ -78,6 +78,14 @@ export class FfmpegStartupError extends Error {
   }
 }
 
+/** The audio resource failed before Discord playback was confirmed; the track is skipped like unplayable media. */
+class AudioStartupFailedError extends Error {
+  constructor(error: unknown) {
+    super(`Audio failed before playback started: ${sanitizeFfmpegError(error)}`);
+    this.name = 'AudioStartupFailedError';
+  }
+}
+
 const getFfmpegStartupError = (error: unknown) => {
   const detail = error instanceof Error ? error.message : String(error);
   const isInvalidOutput = /Invalid data found when processing input/i.test(detail);
@@ -139,6 +147,9 @@ export default class {
   private currentQueueEntryVersion = 0;
   private nowPlayingQueueEntryVersion: number | null = null;
   private readonly playbackAttempts: PlaybackAttemptTracker<QueuedSong, VoiceConnection>;
+  private pendingPlaybackAttempt?: PlaybackAttemptToken;
+  private recoveringPlaybackAttempt?: PlaybackAttemptToken;
+  private readonly pendingAudioWaits = new Map<PlaybackAttemptToken, AbortController>();
   private readonly programmaticallyStoppedAudioPlayers = new WeakSet<AudioPlayer>();
   private playPositionInterval: NodeJS.Timeout | undefined;
   private playingMessage?: PlayingMessageState;
@@ -243,7 +254,8 @@ export default class {
     this.voiceConnectionGeneration++;
     this.pendingConnection = undefined;
     this.prefetchedMedia = undefined;
-    this.playbackAttempts.invalidate();
+    this.invalidatePlaybackAttempts();
+    this.pendingPlaybackAttempt = undefined;
     this.voiceActivitySessionGeneration++;
 
     if (this.voiceConnection) {
@@ -274,11 +286,15 @@ export default class {
   }
 
   async seek(positionSeconds: number, {preservePausedState = false} = {}): Promise<void> {
-    const attempt = this.playbackAttempts.begin();
-    const stayPaused = preservePausedState && this.status === STATUS.PAUSED;
+    // Playback that is still starting is reported as paused, but the user expects it to keep playing.
+    const stayPaused = preservePausedState && this.status === STATUS.PAUSED && !this.isPlaybackStarting();
+    const attempt = this.beginPlaybackAttempt();
+    // A paused seek only moves the resume position; it never starts audio.
+    this.pendingPlaybackAttempt = stayPaused ? undefined : attempt;
     try {
       await this.seekWithAttempt(positionSeconds, attempt, stayPaused);
     } finally {
+      this.settlePlaybackAttempt(attempt);
       this.requestPlayingMessageUpdate();
     }
   }
@@ -337,8 +353,20 @@ export default class {
   }
 
   async play(allowAgeRestrictedFallback = true): Promise<void> {
-    const attempt = this.playbackAttempts.begin();
-    await this.playWithAttempt(attempt, allowAgeRestrictedFallback);
+    const attempt = this.beginPlaybackAttempt();
+    this.pendingPlaybackAttempt = attempt;
+    try {
+      await this.playWithAttempt(attempt, allowAgeRestrictedFallback);
+    } finally {
+      this.settlePlaybackAttempt(attempt);
+    }
+  }
+
+  /** Whether the latest play or seek is still waiting for audio to actually start. */
+  isPlaybackStarting(): boolean {
+    return this.pendingPlaybackAttempt !== undefined
+      && this.playbackAttempts.isLatest(this.pendingPlaybackAttempt)
+      && this.recoveringPlaybackAttempt !== this.pendingPlaybackAttempt;
   }
 
   async replay(): Promise<void> {
@@ -347,15 +375,24 @@ export default class {
   }
 
   pause(): void {
-    if (this.status !== STATUS.PLAYING) {
+    if (this.status !== STATUS.PLAYING
+      && (!this.pendingPlaybackAttempt || !this.playbackAttempts.isLatest(this.pendingPlaybackAttempt))) {
       throw new Error('Not currently playing.');
     }
 
-    this.playbackAttempts.invalidate();
+    this.invalidatePlaybackAttempts();
     this.status = STATUS.PAUSED;
 
     if (this.audioPlayer) {
-      this.audioPlayer.pause();
+      if (this.audioPlayer.state.status === AudioPlayerStatus.Playing) {
+        this.audioPlayer.pause();
+      } else if (this.audioPlayer.state.status !== AudioPlayerStatus.Paused) {
+        // Only Playing can be paused. Buffering and AutoPaused audio would start by
+        // itself later, and an Idle resource cannot be resumed.
+        this.stopAudioPlayer(true);
+        this.audioPlayer = null;
+        this.audioResource = null;
+      }
     }
 
     this.stopTrackingPosition();
@@ -376,7 +413,7 @@ export default class {
     try {
       if (!destinationSong) {
         await this.finishQueue();
-      } else if (this.status !== STATUS.PAUSED) {
+      } else if (this.status !== STATUS.PAUSED || this.isPlaybackStarting()) {
         const playPromise = this.play();
         const destinationConnection = this.voiceConnection;
         if (destinationConnection && destinationSong && destinationQueueEntryVersion !== null) {
@@ -514,7 +551,7 @@ export default class {
     let destinationPlayback: PlayerPlaybackAttemptContext | null = null;
 
     try {
-      if (this.status !== STATUS.PAUSED) {
+      if (this.status !== STATUS.PAUSED || this.isPlaybackStarting()) {
         const playPromise = this.play();
         const destinationConnection = this.voiceConnection;
         if (destinationConnection && destinationSong) {
@@ -759,9 +796,8 @@ export default class {
 
     const currentSong = this.getCurrent();
     const currentQueueEntryVersion = this.getCurrentQueueEntryId();
-    const voiceConnection = await this.ensureVoiceConnectionReady();
-
-    if (!this.playbackAttempts.isCurrent(attempt, voiceConnection)) {
+    const voiceConnection = await this.ensureVoiceConnectionReadyFor(attempt);
+    if (!voiceConnection) {
       return;
     }
 
@@ -810,51 +846,51 @@ export default class {
 
     const previousPosition = this.positionInSeconds;
     this.stopTrackingPosition();
-    let stream: Readable | null;
+    let stream: Readable | null = null;
+    let audioPlayer: AudioPlayer | undefined;
     try {
       stream = await this.getStream(currentSong, {seek: realPositionSeconds, to}, playback);
+      if (!stream) {
+        return;
+      }
+
+      if (!this.playbackAttempts.owns(playback)) {
+        this.destroyStaleStream(stream);
+        return;
+      }
+
+      audioPlayer = createAudioPlayer({
+        behaviors: {
+          // Needs to be somewhat high for livestreams
+          maxMissedFrames: 50,
+        },
+      });
+      this.audioPlayer = audioPlayer;
+      voiceConnection.subscribe(audioPlayer);
+      this.attachListeners();
+      this.playAudioPlayerResource(this.createAudioStream(stream));
+      if (!await this.confirmAudioPlayerPlaying(audioPlayer, playback, stream)) {
+        return;
+      }
+
+      this.startTrackingPosition(positionSeconds);
+      this.status = STATUS.PLAYING;
+      this.nowPlaying = currentSong;
+      this.nowPlayingQueueEntryVersion = currentQueueEntryVersion;
     } catch (error: unknown) {
-      if (this.playbackAttempts.owns(playback)) {
-        this.positionInSeconds = previousPosition;
-        this.audioPlayer = null;
-        this.audioResource = null;
+      if (!this.recoverFromFailedStart(playback, previousPosition, audioPlayer, stream)) {
+        return;
       }
 
       await this.handlePlaybackError(error, playback, true);
-      return;
     }
-
-    if (!stream) {
-      return;
-    }
-
-    if (!this.playbackAttempts.owns(playback)) {
-      this.destroyStaleStream(stream);
-      return;
-    }
-
-    this.audioPlayer = createAudioPlayer({
-      behaviors: {
-        // Needs to be somewhat high for livestreams
-        maxMissedFrames: 50,
-      },
-    });
-    voiceConnection.subscribe(this.audioPlayer);
-    this.attachListeners();
-    this.playAudioPlayerResource(this.createAudioStream(stream));
-    this.startTrackingPosition(positionSeconds);
-
-    this.status = STATUS.PLAYING;
-    this.nowPlaying = currentSong;
-    this.nowPlayingQueueEntryVersion = currentQueueEntryVersion;
   }
 
   private async playWithAttempt(attempt: PlaybackAttemptToken, allowAgeRestrictedFallback: boolean): Promise<void> {
     const currentSong = this.getCurrent();
     const currentQueueEntryVersion = this.getCurrentQueueEntryId();
-    const voiceConnection = await this.ensureVoiceConnectionReady();
-
-    if (!this.playbackAttempts.isCurrent(attempt, voiceConnection)) {
+    const voiceConnection = await this.ensureVoiceConnectionReadyFor(attempt);
+    if (!voiceConnection) {
       return;
     }
 
@@ -883,25 +919,33 @@ export default class {
     }
 
     // Resume from paused state
-    if (this.status === STATUS.PAUSED
+    const resuming = this.status === STATUS.PAUSED
       && currentSong === this.nowPlaying
-      && this.currentQueueEntryVersion === this.nowPlayingQueueEntryVersion) {
-      if (this.audioPlayer) {
-        this.audioPlayer.unpause();
+      && this.currentQueueEntryVersion === this.nowPlayingQueueEntryVersion;
+    const resumableAudioPlayer = resuming ? this.getResumableAudioPlayer() : undefined;
+    // Was disconnected or stopped while buffering, need to recreate stream
+    if (resuming && !resumableAudioPlayer && !currentSong.isLive) {
+      return this.seekWithAttempt(this.getPosition(), attempt);
+    }
+
+    const previousPosition = this.positionInSeconds;
+    this.stopTrackingPosition();
+    let stream: Readable | null = null;
+    let audioPlayer: AudioPlayer | undefined;
+    try {
+      if (resumableAudioPlayer) {
+        audioPlayer = resumableAudioPlayer;
+        audioPlayer.unpause();
+        if (!await this.confirmAudioPlayerPlaying(audioPlayer, playback)) {
+          return;
+        }
+
         this.status = STATUS.PLAYING;
         this.startTrackingPosition();
         return;
       }
 
-      // Was disconnected, need to recreate stream
-      if (!currentSong.isLive) {
-        return this.seekWithAttempt(this.getPosition(), attempt);
-      }
-    }
-
-    const previousPosition = this.positionInSeconds;
-    this.stopTrackingPosition();
-    try {
+      this.status = STATUS.PAUSED;
       let positionSeconds: number | undefined;
       let to: number | undefined;
       if (currentSong.offset !== undefined) {
@@ -909,7 +953,7 @@ export default class {
         to = currentSong.length + currentSong.offset;
       }
 
-      const stream = await this.getStream(currentSong, {seek: positionSeconds, to}, playback);
+      stream = await this.getStream(currentSong, {seek: positionSeconds, to}, playback);
       if (!stream) {
         return;
       }
@@ -919,26 +963,27 @@ export default class {
         return;
       }
 
-      this.audioPlayer = createAudioPlayer({
+      audioPlayer = createAudioPlayer({
         behaviors: {
           // Needs to be somewhat high for livestreams
           maxMissedFrames: 50,
         },
       });
-      voiceConnection.subscribe(this.audioPlayer);
+      this.audioPlayer = audioPlayer;
+      voiceConnection.subscribe(audioPlayer);
       this.attachListeners();
       this.playAudioPlayerResource(this.createAudioStream(stream));
+      if (!await this.confirmAudioPlayerPlaying(audioPlayer, playback, stream)) {
+        return;
+      }
 
       this.status = STATUS.PLAYING;
       this.nowPlaying = currentSong;
       this.nowPlayingQueueEntryVersion = currentQueueEntryVersion;
       this.startTrackingPosition(0);
     } catch (error: unknown) {
-      if (this.playbackAttempts.owns(playback)) {
-        this.positionInSeconds = previousPosition;
-        this.status = STATUS.PAUSED;
-        this.audioPlayer = null;
-        this.audioResource = null;
+      if (!this.recoverFromFailedStart(playback, previousPosition, audioPlayer, stream)) {
+        return;
       }
 
       await this.handlePlaybackError(
@@ -949,13 +994,138 @@ export default class {
     }
   }
 
+  /** Returns null when a newer action replaced the attempt while voice was connecting. */
+  private async ensureVoiceConnectionReadyFor(attempt: PlaybackAttemptToken): Promise<VoiceConnection | null> {
+    try {
+      const voiceConnection = await this.ensureVoiceConnectionReady();
+      return this.playbackAttempts.isCurrent(attempt, voiceConnection) ? voiceConnection : null;
+    } catch (error: unknown) {
+      if (!this.playbackAttempts.isLatest(attempt)) {
+        return null;
+      }
+
+      throw error;
+    }
+  }
+
+  private getResumableAudioPlayer(): AudioPlayer | undefined {
+    const status = this.audioPlayer?.state.status;
+    return status === AudioPlayerStatus.Paused || status === AudioPlayerStatus.Playing ? this.audioPlayer! : undefined;
+  }
+
+  private beginPlaybackAttempt(): PlaybackAttemptToken {
+    this.cancelAudioPlayerWaits();
+    this.recoveringPlaybackAttempt = undefined;
+    return this.playbackAttempts.begin();
+  }
+
+  private settlePlaybackAttempt(attempt: PlaybackAttemptToken): void {
+    if (this.pendingPlaybackAttempt === attempt) {
+      this.pendingPlaybackAttempt = undefined;
+      this.recoveringPlaybackAttempt = undefined;
+    }
+  }
+
+  private invalidatePlaybackAttempts(): void {
+    this.playbackAttempts.invalidate();
+    this.recoveringPlaybackAttempt = undefined;
+    this.cancelAudioPlayerWaits();
+  }
+
+  private cancelAudioPlayerWaits(): void {
+    for (const controller of this.pendingAudioWaits.values()) {
+      controller.abort();
+    }
+
+    this.pendingAudioWaits.clear();
+  }
+
+  private async waitForAudioPlayerPlaying(audioPlayer: AudioPlayer, controller: AbortController): Promise<void> {
+    const timeout = setTimeout(() => {
+      controller.abort();
+    }, 15_000);
+    try {
+      await entersState(audioPlayer, AudioPlayerStatus.Playing, controller.signal);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /** Returns false, after discarding the audio, when a newer action replaced this attempt. */
+  private async confirmAudioPlayerPlaying(audioPlayer: AudioPlayer, playback: PlayerPlaybackAttemptContext, stream?: Readable): Promise<boolean> {
+    if (this.playbackAttempts.owns(playback)) {
+      const controller = new AbortController();
+      this.pendingAudioWaits.set(playback.attempt, controller);
+      try {
+        await this.waitForAudioPlayerPlaying(audioPlayer, controller);
+      } catch (error: unknown) {
+        // Only the current attempt reports its failure; a replaced one is discarded below.
+        if (this.playbackAttempts.owns(playback)) {
+          // The 15-second timeout aborts the wait; any other rejection is the resource failing.
+          throw controller.signal.aborted ? error : new AudioStartupFailedError(error);
+        }
+      } finally {
+        if (this.pendingAudioWaits.get(playback.attempt) === controller) {
+          this.pendingAudioWaits.delete(playback.attempt);
+        }
+      }
+    }
+
+    if (!this.playbackAttempts.owns(playback)) {
+      this.disposeStaleAudioPlayer(audioPlayer, stream);
+      return false;
+    }
+
+    if (audioPlayer.state.status !== AudioPlayerStatus.Playing) {
+      throw new AudioStartupFailedError('Audio playback stopped before startup was confirmed.');
+    }
+
+    return true;
+  }
+
+  private disposeStaleAudioPlayer(audioPlayer?: AudioPlayer, stream?: Readable | null): void {
+    // A newer pause/resume can reuse the same audio player and resource.
+    if (audioPlayer && this.audioPlayer !== audioPlayer) {
+      this.programmaticallyStoppedAudioPlayers.add(audioPlayer);
+      audioPlayer.stop(true);
+      if (stream) {
+        this.destroyStaleStream(stream);
+      }
+    }
+  }
+
+  /**
+   * Cleans up after a failed start. Returns false when the attempt was replaced:
+   * the newer action owns the player state, so the failure is not reported.
+   */
+  private recoverFromFailedStart(
+    playback: PlayerPlaybackAttemptContext,
+    previousPosition: number,
+    audioPlayer?: AudioPlayer,
+    stream?: Readable | null,
+  ): boolean {
+    this.disposeStaleAudioPlayer(audioPlayer, stream);
+    if (!this.playbackAttempts.owns(playback)) {
+      return false;
+    }
+
+    this.stopAudioPlayer(true);
+    stream?.destroy();
+    this.positionInSeconds = previousPosition;
+    this.status = STATUS.PAUSED;
+    this.audioPlayer = null;
+    this.audioResource = null;
+    this.recoveringPlaybackAttempt = playback.attempt;
+    return true;
+  }
+
   private async handlePlaybackError(
     error: unknown,
     playback: PlayerPlaybackAttemptContext,
     allowAgeRestrictedFallback: boolean,
   ): Promise<void> {
     if (!this.playbackAttempts.owns(playback)) {
-      throw error;
+      return;
     }
 
     const isGone = typeof error === 'object'
@@ -967,17 +1137,14 @@ export default class {
       && error.reason === 'age-restricted'
       && allowAgeRestrictedFallback) {
       const fallbackHandled = await this.tryAgeRestrictedAudioFallback(playback);
-      if (fallbackHandled) {
+      if (fallbackHandled || !this.playbackAttempts.owns(playback)) {
         return;
-      }
-
-      if (!this.playbackAttempts.owns(playback)) {
-        throw error;
       }
     }
 
     if (error instanceof YtDlpMediaUnavailableError
       || error instanceof FfmpegMediaUnavailableError
+      || error instanceof AudioStartupFailedError
       || isGone) {
       const detail = sanitizePlaybackError(error instanceof Error ? error : 'media returned HTTP 410');
       console.warn(`Skipping unplayable track for guild ${this.guildId} (${getMediaIdentifierForLog(playback.song)}): ${detail}`);
@@ -1384,6 +1551,8 @@ export default class {
     console.warn(`Trying audio fallback for age-restricted YouTube track in guild ${this.guildId}: ${getMediaIdentifierForLog(song)} -> ${getMediaIdentifierForLog(replacement)}`);
 
     try {
+      this.pendingPlaybackAttempt = attempt;
+      this.recoveringPlaybackAttempt = undefined;
       await this.playWithAttempt(attempt, false);
       return true;
     } catch (error: unknown) {
@@ -1443,7 +1612,7 @@ export default class {
   }
 
   private async finishQueue(): Promise<void> {
-    this.playbackAttempts.invalidate();
+    this.invalidatePlaybackAttempts();
     this.stopTrackingPosition();
     this.status = STATUS.IDLE;
     this.stopAudioPlayer(true);

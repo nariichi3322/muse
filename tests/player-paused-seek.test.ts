@@ -5,10 +5,14 @@ import {afterEach, beforeEach, expect, it, vi} from 'vitest';
 
 vi.mock('../src/inversify.config.js', () => ({default: {get: vi.fn()}}));
 
-vi.mock('@discordjs/voice', async importOriginal => ({
-  ...await importOriginal<typeof import('@discordjs/voice')>(),
-  entersState: vi.fn().mockResolvedValue(undefined),
-}));
+vi.mock('@discordjs/voice', async importOriginal => {
+  const actual = await importOriginal<typeof import('@discordjs/voice')>();
+  return {
+    ...actual,
+    // The fake voice connection is already ready; audio startup uses the real wait.
+    entersState: vi.fn(async (target: never, status: never, signal: never) => status === actual.AudioPlayerStatus.Playing ? actual.entersState(target, status, signal) : target),
+  };
+});
 
 import {AudioPlayer, AudioPlayerStatus, createAudioPlayer, createAudioResource, StreamType} from '@discordjs/voice';
 import Player, {MediaSource, STATUS} from '../src/services/player.js';
@@ -61,14 +65,17 @@ it('does not start buffering replacement audio for a paused seek', async () => {
 
     // Resource creation waits for an explicit resume. The real voice player
     // cannot pause Buffering, so starting it during the seek would leak audio.
-    await player.play();
+    const resumed = player.play();
+    await vi.waitFor(() => expect(getStream).toHaveBeenCalled());
     const audioPlayer = (player as unknown as {audioPlayer: AudioPlayer}).audioPlayer;
     expect(audioPlayer.state.status).toBe(AudioPlayerStatus.Buffering);
     expect(audioPlayer.pause()).toBe(false);
+    expect(player.status).toBe(STATUS.PAUSED);
     expect(getStream).toHaveBeenCalledWith(player.getCurrent(), {seek: 25, to: 100}, expect.objectContaining({song: player.getCurrent()}));
     const playing = once(audioPlayer, AudioPlayerStatus.Playing);
     stream.write(Buffer.from([0xf8, 0xff, 0xfe]));
     await playing;
+    await resumed;
     expect(player.status).toBe(STATUS.PLAYING);
     expect(audioPlayer.state.status).toBe(AudioPlayerStatus.Playing);
     player.pause();
