@@ -56,6 +56,7 @@ const PREFETCH_LEAD_SECONDS = 60;
 const PREFETCH_MAX_AGE_MS = 10 * 60 * 1000;
 const VOICE_CONNECTION_ATTEMPTS = 3;
 const VOICE_CONNECTION_ATTEMPT_TIMEOUT_MS = 20_000;
+const VOICE_STALL_TIMEOUT_MS = 20_000;
 
 const sanitizeFfmpegError = sanitizePlaybackError;
 
@@ -139,6 +140,7 @@ export default class {
   public loopCurrentQueue = false;
   private currentChannel: VoiceChannel | undefined;
   private voiceConnectionGeneration = 0;
+  private voiceStallTimer?: NodeJS.Timeout;
   private pendingConnection?: {channelId: string; promise: Promise<void>};
   private queue: QueuedSong[] = [];
   private queuePosition = 0;
@@ -196,16 +198,7 @@ export default class {
     }
 
     this.disconnect();
-    const promise = this.connectWithRetries(channel, this.voiceConnectionGeneration);
-    this.pendingConnection = {channelId: channel.id, promise};
-
-    try {
-      await promise;
-    } finally {
-      if (this.pendingConnection?.promise === promise) {
-        this.pendingConnection = undefined;
-      }
-    }
+    await this.trackConnection(channel);
   }
 
   /** Resolve known audio while an initial voice connection becomes ready. */
@@ -255,6 +248,8 @@ export default class {
       clearTimeout(this.disconnectTimer);
       this.disconnectTimer = null;
     }
+
+    clearTimeout(this.voiceStallTimer);
 
     if (this.voiceConnection) {
       logPlaybackDiagnostic('disconnect', {...this.getPlaybackDiagnostics(), reason});
@@ -721,6 +716,19 @@ export default class {
     return this.voiceActivityVolumeTarget ?? this.volume ?? this.defaultVolume;
   }
 
+  private async trackConnection(channel: VoiceChannel): Promise<void> {
+    const promise = this.connectWithRetries(channel, this.voiceConnectionGeneration);
+    this.pendingConnection = {channelId: channel.id, promise};
+
+    try {
+      await promise;
+    } finally {
+      if (this.pendingConnection?.promise === promise) {
+        this.pendingConnection = undefined;
+      }
+    }
+  }
+
   private async connectWithRetries(channel: VoiceChannel, generation: number): Promise<void> {
     const settings = await getGuildSettings(this.guildId);
     if (generation !== this.voiceConnectionGeneration) {
@@ -753,6 +761,7 @@ export default class {
         }
 
         debug(`Voice connection state changed: ${oldState.status} -> ${newState.status}`);
+        this.watchForVoiceStall(voiceConnection, oldState.status, newState.status);
 
         if (this.voiceConnection === voiceConnection
           && newState.status === VoiceConnectionStatus.Ready
@@ -1536,6 +1545,50 @@ export default class {
     });
   }
 
+  // The library has no timeout on a reconnect: one stayed in connecting for 39 hours, until a member joined.
+  private watchForVoiceStall(voiceConnection: VoiceConnection, oldStatus: VoiceConnectionStatus, newStatus: VoiceConnectionStatus): void {
+    if (this.voiceConnection !== voiceConnection) {
+      return;
+    }
+
+    if (newStatus === VoiceConnectionStatus.Ready || newStatus === VoiceConnectionStatus.Destroyed) {
+      clearTimeout(this.voiceStallTimer);
+    } else if (oldStatus === VoiceConnectionStatus.Ready) {
+      this.voiceStallTimer = setTimeout(() => {
+        void this.rejoinStalledVoice(voiceConnection);
+      }, VOICE_STALL_TIMEOUT_MS);
+    }
+  }
+
+  private async rejoinStalledVoice(stalled: VoiceConnection): Promise<void> {
+    // Shortcut: a bot dragged to another channel rejoins the one it was connected to, resolve joinConfig.channelId if that matters.
+    const channel = this.currentChannel;
+    if (this.voiceConnection !== stalled || !channel) {
+      return;
+    }
+
+    const generation = this.voiceConnectionGeneration;
+    console.warn(`Voice connection for guild ${this.guildId} stuck in ${stalled.state.status}; joining again.`);
+    destroyVoiceConnection(stalled);
+
+    try {
+      // A fresh join keeps the queue, session, and audio player; only the connection is replaced.
+      await this.trackConnection(channel);
+      if (this.audioPlayer) {
+        this.voiceConnection?.subscribe(this.audioPlayer);
+      }
+    } catch (error: unknown) {
+      if (generation !== this.voiceConnectionGeneration) {
+        return;
+      }
+
+      console.error(`Could not rejoin voice for guild ${this.guildId}:`, sanitizeFfmpegError(error));
+      // The failed join cleared the connection, and disconnect() only tears playback down when one is set.
+      this.voiceConnection = stalled;
+      this.disconnect('voice-recovery-exhausted');
+    }
+  }
+
   private async waitForVoiceConnectionReady(voiceConnection: VoiceConnection): Promise<void> {
     await entersState(voiceConnection, VoiceConnectionStatus.Ready, 60_000);
   }
@@ -1715,9 +1768,10 @@ export default class {
     this.invalidatePlaybackAttempts();
     // A play or disconnect during the settings lookup owns the player afterwards.
     const attempt = this.playbackAttempts.latest();
-    const {voiceConnection} = this;
+    // A stalled-voice rejoin replaces the connection but keeps the idle state, so compare generations.
+    const generation = this.voiceConnectionGeneration;
     const ownsIdle = () => this.playbackAttempts.isLatest(attempt)
-      && this.voiceConnection === voiceConnection && this.status === STATUS.IDLE;
+      && this.voiceConnectionGeneration === generation && this.status === STATUS.IDLE;
     if (this.disconnectTimer) {
       clearTimeout(this.disconnectTimer);
       this.disconnectTimer = null;
