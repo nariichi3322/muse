@@ -93,6 +93,21 @@ describe('GetSongs provider routing', () => {
     expect(youtubeAPI.search).not.toHaveBeenCalled();
   });
 
+  it.each([
+    'https://www.twitch.tv/example_channel',
+    'https://twitch.tv/example_channel',
+    'https://m.twitch.tv/example_channel',
+    'https://clips.twitch.tv/SomeClip',
+  ])('resolves %s through yt-dlp without probing its HTML as audio', async url => {
+    const {getSongs} = makeGetSongsHarness();
+    dependencyMocks.getSoundCloudMetadata.mockResolvedValue({title: 'Example (live)', uploader: 'Example', duration: null});
+
+    const [songs] = await getSongs.getSongs(url, 20, false);
+
+    expect(songs).toEqual([expect.objectContaining({url, source: 2, title: 'Example (live)', artist: 'Example', length: 0})]);
+    expect(dependencyMocks.ffprobe).not.toHaveBeenCalled();
+  });
+
   it('caps SoundCloud playlists in source order and retains page URLs', async () => {
     const {getSongs} = makeGetSongsHarness();
     const url = 'https://soundcloud.com/artist/sets/album';

@@ -71,6 +71,9 @@ export default class {
       }
     } else if (['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com', 'snd.sc'].includes(url.host)) {
       newSongs.push(...await this.soundCloudSource(url.href, playlistLimit));
+    } else if (['twitch.tv', 'www.twitch.tv', 'm.twitch.tv', 'clips.twitch.tv'].includes(url.host)) {
+      // Shortcut: Twitch reuses MediaSource.SoundCloud, which only means resolved by yt-dlp without YouTube cookies; give it its own source if they diverge.
+      newSongs.push(...await this.soundCloudSource(url.href, playlistLimit));
     } else if (url.protocol === 'spotify:' || url.host === 'open.spotify.com') {
       if (this.spotifyAPI === undefined) {
         throw new Error('Spotify is not enabled!');
