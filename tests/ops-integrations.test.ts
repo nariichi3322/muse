@@ -2479,7 +2479,7 @@ describe('YouTube FFmpeg startup HTTP 403 fallback', () => {
 describe('live HLS start index', () => {
   const song = (overrides: Partial<QueuedSong> = {}): QueuedSong => ({title: 'Media', artist: 'Artist', url: 'abcdefghijk', length: 0, offset: 0, playlist: null, isLive: false, thumbnailUrl: null, source: MediaSource.Youtube, addedInChannelId: 'text', requestedBy: 'user', ...overrides});
   const media = (extra: object) => ({stdout: JSON.stringify({url: 'https://media.example/live.m3u8', ...extra})});
-  const startIndex = ['-live_start_index', '-8'];
+  const startIndex = ['-live_start_index', '-16'];
   const inputOptionsFor = async (input: QueuedSong) => {
     const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
     const createReadStream = vi.fn().mockResolvedValue(new PassThrough());

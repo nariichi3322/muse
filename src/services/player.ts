@@ -1324,10 +1324,11 @@ export default class {
         '-reconnect_delay_max',
         '5',
         ...this.buildFfmpegHeaderOptions(mediaSource.headers),
-        // Start 8 segments (about 16 s) behind the live edge, so a playlist that stops
-        // updating for a while drains this buffer instead of going silent. The option
+        // Start 16 segments behind the live edge, so a playlist that stops updating for a
+        // while drains this buffer instead of going silent. YouTube live segments are about
+        // 1 s; at -8 the cushion was only about 6 s and 8-12 s stalls went silent. The option
         // belongs to the HLS demuxer; FFmpeg refuses to open other inputs with it.
-        ...(mediaSource.isLive && mediaSource.protocol?.startsWith('m3u8') ? ['-live_start_index', '-8'] : []),
+        ...(mediaSource.isLive && mediaSource.protocol?.startsWith('m3u8') ? ['-live_start_index', '-16'] : []),
         ...this.getRangeInputOptions(song, options),
       ],
       cache,
