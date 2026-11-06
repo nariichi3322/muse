@@ -1324,16 +1324,34 @@ export default class {
         '-reconnect_delay_max',
         '5',
         ...this.buildFfmpegHeaderOptions(mediaSource.headers),
-        // Start 16 segments behind the live edge, so a playlist that stops updating for a
-        // while drains this buffer instead of going silent. YouTube live segments are about
-        // 1 s; at -8 the cushion was only about 6 s and 8-12 s stalls went silent. The option
-        // belongs to the HLS demuxer; FFmpeg refuses to open other inputs with it.
-        ...(mediaSource.isLive && mediaSource.protocol?.startsWith('m3u8') ? ['-live_start_index', '-16'] : []),
+        // Start behind the live edge, so a playlist that stops updating for a while drains
+        // this buffer instead of going silent. The option belongs to the HLS demuxer; FFmpeg
+        // refuses to open other inputs with it.
+        ...(mediaSource.isLive && mediaSource.protocol?.startsWith('m3u8') ? ['-live_start_index', await this.getLiveStartIndex(mediaSource)] : []),
         ...this.getRangeInputOptions(song, options),
       ],
       cache,
       diagnostics: this.getPlaybackDiagnostics(song),
     };
+  }
+
+  /**
+   * At least 8 segments and about 16 s of audio. Segment length varies by stream: low-latency
+   * YouTube lives use 1 s segments, where 8 held only about 6 s; normal ones use 5 s, where 8
+   * already sits about 40 s behind live.
+   */
+  private async getLiveStartIndex(mediaSource: YtDlpMediaSource): Promise<string> {
+    try {
+      const response = await fetch(mediaSource.url, {headers: mediaSource.headers, signal: AbortSignal.timeout(3000)});
+      const target = Number(/^#EXT-X-TARGETDURATION:([\d.]+)/m.exec(await response.text())?.[1]);
+      if (target > 0) {
+        return String(-Math.max(8, Math.ceil(16 / target)));
+      }
+    } catch (error: unknown) {
+      debug(`Live playlist read failed for guild ${this.guildId}: ${sanitizeFfmpegError(error)}`);
+    }
+
+    return '-8';
   }
 
   private startTrackingPosition(initalPosition?: number): void {

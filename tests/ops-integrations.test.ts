@@ -2480,6 +2480,13 @@ describe('live HLS start index', () => {
   const song = (overrides: Partial<QueuedSong> = {}): QueuedSong => ({title: 'Media', artist: 'Artist', url: 'abcdefghijk', length: 0, offset: 0, playlist: null, isLive: false, thumbnailUrl: null, source: MediaSource.Youtube, addedInChannelId: 'text', requestedBy: 'user', ...overrides});
   const media = (extra: object) => ({stdout: JSON.stringify({url: 'https://media.example/live.m3u8', ...extra})});
   const startIndex = ['-live_start_index', '-16'];
+  const playlist = vi.fn(async () => new Response('#EXTM3U\n#EXT-X-TARGETDURATION:1\n'));
+  beforeEach(() => {
+    vi.stubGlobal('fetch', playlist);
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
   const inputOptionsFor = async (input: QueuedSong) => {
     const player = new Player({getEntryFor: vi.fn().mockResolvedValue(null)} as never, GUILD_ID);
     const createReadStream = vi.fn().mockResolvedValue(new PassThrough());
@@ -2499,10 +2506,22 @@ describe('live HLS start index', () => {
     ['VOD m3u8', {is_live: false, protocol: 'm3u8_native'}, false],
     ['live https', {is_live: true, protocol: 'https'}, false],
     ['live without protocol', {is_live: true}, false],
-  ] as const)('starts eight segments back only for %s', async (_name, extra, expected) => {
+  ] as const)('starts behind the live edge only for %s', async (_name, extra, expected) => {
     dependencyMocks.execa.mockResolvedValueOnce(media(extra));
     const options = await inputOptionsFor(song());
     expect(options).toEqual(expected ? expect.arrayContaining(startIndex) : expect.not.arrayContaining(['-live_start_index']));
+  });
+
+  it.each([
+    ['5 s segments', async () => new Response('#EXTM3U\n#EXT-X-TARGETDURATION:5\n'), '-8'],
+    ['2 s segments', async () => new Response('#EXTM3U\n#EXT-X-TARGETDURATION:2\n'), '-8'],
+    ['a playlist without target duration', async () => new Response('<html>'), '-8'],
+    ['a failed playlist read', async () => Promise.reject(new Error('offline')), '-8'],
+  ] as const)('keeps eight segments for %s', async (_name, response, expected) => {
+    playlist.mockImplementationOnce(response);
+    dependencyMocks.execa.mockResolvedValueOnce(media({is_live: true, protocol: 'm3u8_native', http_headers: {'User-Agent': 'yt'}}));
+    expect(await inputOptionsFor(song())).toEqual(expect.arrayContaining(['-live_start_index', expected]));
+    expect(playlist).toHaveBeenLastCalledWith('https://media.example/live.m3u8', expect.objectContaining({headers: expect.objectContaining({'User-Agent': 'yt'})}));
   });
 
   it('starts SoundCloud live HLS eight segments back too', async () => {
