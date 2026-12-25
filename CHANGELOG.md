@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Play Bilibili videos, multi-part videos, and livestreams through yt-dlp. Prefer Bilibili's own media servers, since its Akamai nodes reject FFmpeg's requests with HTTP 403.
+
 ## [2.12.0] - 2026-10-30
 
 - Keep one shared player card per listening session, with the classic artwork, requester, source, progress bar, and upcoming songs. Move the card and its controls to the latest queue receipt in the session's text channel; older receipts keep their confirmation text.

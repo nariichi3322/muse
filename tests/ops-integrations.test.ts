@@ -468,10 +468,27 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
   it.each([
     'ERROR: [soundcloud] 123: This video is DRM protected',
     'ERROR: [soundcloud] artist/removed: Unable to download JSON metadata: HTTP Error 404: Not Found',
-  ])('classifies permanent SoundCloud extraction failure as unplayable: %s', async stderr => {
+    'ERROR: [BiliBili] 1GJ411x7h7: This video may be deleted or geo-restricted. You might want to try a VPN or a proxy server (with --proxy)',
+  ])('classifies permanent extraction failure as unplayable: %s', async stderr => {
     dependencyMocks.execa.mockRejectedValue({stderr});
     await expect(getSoundCloudMediaSource('https://soundcloud.com/artist/protected'))
       .rejects.toBeInstanceOf(YtDlpMediaUnavailableError);
+  });
+
+  it.each([
+    ['a usable node on the second extraction', 1, 2],
+    ['the last Akamai node after two more extractions', 3, 3],
+  ])('re-extracts Bilibili audio that landed on Akamai and returns %s', async (_name, akamaiResponses, extractions) => {
+    const akamai = 'https://upos-hz-mirrorakam.akamaized.net/audio.m4s';
+    const usable = 'https://upos-sz-mirrorcosov.bilivideo.com/audio.m4s';
+    dependencyMocks.execa.mockResolvedValue({stdout: JSON.stringify({url: usable})});
+    for (let i = 0; i < akamaiResponses; i++) {
+      dependencyMocks.execa.mockResolvedValueOnce({stdout: JSON.stringify({url: akamai})});
+    }
+
+    await expect(getSoundCloudMediaSource('https://www.bilibili.com/video/BV1xx411c7mD'))
+      .resolves.toMatchObject({url: akamaiResponses < extractions ? usable : akamai});
+    expect(dependencyMocks.execa).toHaveBeenCalledTimes(extractions);
   });
 
   it('preserves temporary SoundCloud failures for retry', async () => {
@@ -628,7 +645,7 @@ describe('OPS-11 yt-dlp extraction and ffmpeg handoff', () => {
       '--js-runtimes',
       'node',
       '-f',
-      'bestaudio/best',
+      'bestaudio[url*=".bilivideo.com"]/bestaudio/best',
       '-S',
       'proto:https',
       'https://www.youtube.com/watch?v=abcdefghijk',
@@ -2202,7 +2219,7 @@ describe('bounded YouTube extraction fallbacks', () => {
     await pending;
     expect(dependencyMocks.execa).toHaveBeenCalledTimes(2);
     for (const call of dependencyMocks.execa.mock.calls) {
-      expect(call[1]).toEqual(expect.arrayContaining(['-f', 'bestaudio/best', '-S', 'proto:https', '--no-cache-dir']));
+      expect(call[1]).toEqual(expect.arrayContaining(['-f', 'bestaudio[url*=".bilivideo.com"]/bestaudio/best', '-S', 'proto:https', '--no-cache-dir']));
       expect(call[2]).toEqual({timeout: 45_000});
     }
   });

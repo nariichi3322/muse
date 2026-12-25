@@ -6,6 +6,11 @@ import path from 'path';
 const YT_DLP_VERSION_TIMEOUT_MS = 15_000;
 const YT_DLP_UPDATE_TIMEOUT_MS = 120_000;
 const YT_DLP_EXTRACT_TIMEOUT_MS = 45_000;
+// Bilibili assigns each format a random CDN node. Its Akamai nodes answer 403 to the
+// open-ended Range header FFmpeg sends, so prefer its own; other sites never match.
+const FORMAT_SELECTOR = 'bestaudio[url*=".bilivideo.com"]/bestaudio/best';
+const BILIBILI_AKAMAI_URL = /^https?:\/\/upos-[^/]+\.akamaized\.net\//;
+const BILIBILI_AKAMAI_RETRIES = 2;
 
 interface YtDlpMediaDownload {
   readonly url?: string;
@@ -78,6 +83,7 @@ const getMediaUnavailableReason = (detail: string): YtDlpMediaUnavailableReason 
     /members-only content/i,
     /this track is not available/i,
     /DRM protected/i,
+    /This video may be deleted or geo-restricted/i,
     /\[soundcloud\][\s\S]*HTTP Error (404|410)\b/i,
   ].some(pattern => pattern.test(detail))
     ? 'unavailable'
@@ -333,7 +339,7 @@ const extractMedia = async (
           ...(useJsRuntime ? ['--js-runtimes', 'node'] : []),
           ...(playerClient ? ['--extractor-args', `youtube:player_client=${playerClient}`] : []),
           '-f',
-          'bestaudio/best',
+          FORMAT_SELECTOR,
           '-S',
           'proto:https',
           ...(cookiesPath && !playerClient ? ['--cookies', cookiesPath] : []),
@@ -419,6 +425,13 @@ export const getSoundCloudMetadata = async (url: string, playlistLimit: number):
   extractMedia(url, Math.max(1, Math.floor(playlistLimit)), false)
 );
 
-export const getSoundCloudMediaSource = async (url: string): Promise<YtDlpMediaSource> => (
-  toMediaSource(await extractMedia(url, undefined, false))
-);
+export const getSoundCloudMediaSource = async (url: string): Promise<YtDlpMediaSource> => {
+  let source = toMediaSource(await extractMedia(url, undefined, false));
+  // Every audio format can land on Akamai at once; extracting again draws new nodes.
+  for (let retries = BILIBILI_AKAMAI_RETRIES; retries > 0 && BILIBILI_AKAMAI_URL.test(source.url); retries--) {
+    // eslint-disable-next-line no-await-in-loop
+    source = toMediaSource(await extractMedia(url, undefined, false));
+  }
+
+  return source;
+};

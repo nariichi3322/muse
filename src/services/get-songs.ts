@@ -71,8 +71,18 @@ export default class {
       }
     } else if (['soundcloud.com', 'www.soundcloud.com', 'm.soundcloud.com', 'on.soundcloud.com', 'snd.sc'].includes(url.host)) {
       newSongs.push(...await this.soundCloudSource(url.href, playlistLimit));
-    } else if (['twitch.tv', 'www.twitch.tv', 'm.twitch.tv', 'clips.twitch.tv'].includes(url.host)) {
-      // Shortcut: Twitch reuses MediaSource.SoundCloud, which only means resolved by yt-dlp without YouTube cookies; give it its own source if they diverge.
+    } else if ([
+      'twitch.tv',
+      'www.twitch.tv',
+      'm.twitch.tv',
+      'clips.twitch.tv',
+      'bilibili.com',
+      'www.bilibili.com',
+      'm.bilibili.com',
+      'live.bilibili.com',
+      'b23.tv',
+    ].includes(url.host)) {
+      // Shortcut: Twitch and Bilibili reuse MediaSource.SoundCloud, which only means resolved by yt-dlp without YouTube cookies; give them their own source if they diverge.
       newSongs.push(...await this.soundCloudSource(url.href, playlistLimit));
     } else if (url.protocol === 'spotify:' || url.host === 'open.spotify.com') {
       if (this.spotifyAPI === undefined) {
@@ -218,7 +228,7 @@ export default class {
         source: MediaSource.SoundCloud,
         isLive: false,
         title: details.title,
-        artist: details.artist ?? details.uploader ?? 'SoundCloud',
+        artist: details.artist ?? details.uploader ?? new URL(trackUrl).host,
         length: Math.max(0, details.duration ?? 0),
         offset: 0,
         playlist,

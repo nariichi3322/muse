@@ -98,6 +98,11 @@ describe('GetSongs provider routing', () => {
     'https://twitch.tv/example_channel',
     'https://m.twitch.tv/example_channel',
     'https://clips.twitch.tv/SomeClip',
+    'https://bilibili.com/video/BV1xx411c7mD',
+    'https://www.bilibili.com/video/BV1xx411c7mD?p=2',
+    'https://m.bilibili.com/video/BV1xx411c7mD',
+    'https://live.bilibili.com/22490788',
+    'https://b23.tv/BV1xx411c7mD',
   ])('resolves %s through yt-dlp without probing its HTML as audio', async url => {
     const {getSongs} = makeGetSongsHarness();
     dependencyMocks.getSoundCloudMetadata.mockResolvedValue({title: 'Example (live)', uploader: 'Example', duration: null});
@@ -125,6 +130,31 @@ describe('GetSongs provider routing', () => {
     expect(dependencyMocks.getSoundCloudMetadata).toHaveBeenCalledWith(url, 1);
     expect(dependencyMocks.getSoundCloudMetadata).toHaveBeenCalledWith('https://soundcloud.com/artist/first', 1);
     expect(dependencyMocks.getSoundCloudMetadata).toHaveBeenCalledTimes(2);
+  });
+
+  it('names the site when a Bilibili live room has no uploader', async () => {
+    const {getSongs} = makeGetSongsHarness();
+    dependencyMocks.getSoundCloudMetadata.mockResolvedValue({title: 'Live room'});
+
+    const [songs] = await getSongs.getSongs('https://live.bilibili.com/22490788', 20, false);
+
+    expect(songs).toEqual([expect.objectContaining({title: 'Live room', artist: 'live.bilibili.com'})]);
+  });
+
+  it('queues each part of a multi-part Bilibili video under its own page URL', async () => {
+    const {getSongs} = makeGetSongsHarness();
+    const url = 'https://www.bilibili.com/video/BV1bK411W797';
+    dependencyMocks.getSoundCloudMetadata
+      .mockResolvedValueOnce({title: 'Anthology', entries: [{url: `${url}?p=1`}, {url: `${url}?p=2`}]})
+      .mockResolvedValueOnce({title: 'Part 1', duration: 90})
+      .mockResolvedValueOnce({title: 'Part 2', duration: 80});
+
+    const [songs] = await getSongs.getSongs(url, 20, false);
+
+    expect(songs).toEqual([
+      expect.objectContaining({title: 'Part 1', url: `${url}?p=1`, playlist: {title: 'Anthology', source: url}}),
+      expect.objectContaining({title: 'Part 2', url: `${url}?p=2`, playlist: {title: 'Anthology', source: url}}),
+    ]);
   });
 
   it('propagates SoundCloud failures without falling back to ffprobe or a YouTube search', async () => {

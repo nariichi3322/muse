@@ -16,6 +16,7 @@ Muse is a **highly-opinionated midwestern self-hosted** Discord music bot **that
 - 🎥 Livestreams
 - ☁️ SoundCloud tracks, share links, and playlists
 - 📺 Twitch live channels, videos, and clips
+- 📺 Bilibili videos, multi-part videos, and livestreams
 - ⏩ Seeking within a song/video
 - 💾 Local caching for better performance
 - 📋 No vote-to-skip - this is anarchy, not a democracy
